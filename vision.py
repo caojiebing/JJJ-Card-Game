@@ -1,0 +1,203 @@
+import ctypes as ct
+from ctypes import wintypes as wt
+import cv2
+import numpy as np
+from engine import DATA
+
+with np.load(DATA/'glyphs.npz') as f:
+    ranks = [k[0] for k in f.files]
+    masks = np.stack(list(f.values())).astype(np.float32)/255
+cv2.setNumThreads(1)
+
+def identify(mask, red):
+    a = cv2.resize(mask,(32,48),interpolation=cv2.INTER_AREA).astype(np.float32)/255
+    scores = 2*(masks*a).sum((1,2))/((masks*masks).sum((1,2))+(a*a).sum())
+    k = int(scores.argmax())
+    r = ranks[k]
+    if scores[k]<.71:
+        return '?'
+    if r=='W':
+        return 'D' if red else 'X'
+    return r
+
+def row(area, mine):
+    if mine:
+        # 托管遮罩和滑选时，牌背由白色变暗。按列恢复亮度。
+        white=area[70:145,:,1].max(axis=0).astype(np.float32)
+        gain=np.where((white>75)&(white<160),218/np.maximum(white,1),1)
+        area=np.clip(area*gain[None,:,None],0,255).astype(np.uint8)
+    green = area[:,:,1]
+    mask = (green<140).astype(np.uint8)*255
+    boxes = sorted(cv2.connectedComponentsWithStats(mask)[2][1:].tolist())
+    found = []
+    for x,y,w,h,n in boxes:
+        if not ((43<=h<=70 if mine else 28<=h<=44) and .19<w/h<1.1):
+            continue
+        if y<5 or x<2 or x+w>=area.shape[1]-1 or y+h>=len(area)-1:
+            continue
+        if not mine and y>42:
+            continue  # Skip suits and card artwork below the rank.
+        # The serif of 1 can extend under 0, so their bounding boxes overlap.
+        # Merge before testing the white margin around the whole rank.
+        if w/h<.45:
+            for xx,yy,ww,hh,_ in boxes:
+                if (x+w-h*.15<=xx<x+w+h*.2 and abs(yy-y)<h*.15
+                        and abs(hh-h)<h*.16 and .38<ww/h<.7 and .62<(xx+ww-x)/h<1):
+                    w=xx+ww-x
+                    break
+        # Require a bright card surrounding the rank, including the top margin.
+        if np.mean(green[y-5:y-1,x:x+w]>165)<.75:
+            continue
+        if np.mean(green[y:y+h,x-2:x]>165)<.68 or np.mean(green[y:y+h,x+w:x+w+2]>165)<.68:
+            continue
+        if found and x<found[-1][0]+found[-1][2]:
+            continue
+        patch=mask[y:y+h,x:x+w]
+        red=np.mean(area[y:y+h,x:x+w,2][patch>0])>115
+        r=identify(patch,red)
+        if r in 'DX' and mine:
+            continue
+        found.append((x,y,w,r))
+    for x,y,w,h,n in boxes:
+        if not (21<=h<=35 and y<95 if mine else 10<=h<=21 and y<38):
+            continue
+        if y<5 or not .55<w/h<1.1 or np.mean(green[y-5:y-1,x:x+w]>165)<.8:
+            continue
+        if not any(abs(xx-x)<h*.4 and h<yy-y<h*1.45 and .7<hh/h<1.3
+                   for xx,yy,ww,hh,_ in boxes):
+            continue
+        patch=mask[y:y+h,x:x+w]
+        red=np.mean(area[y:y+h,x:x+w,2][patch>0])>115
+        if identify(patch,red) in 'DXJ':
+            found.append((x,y,w,'D' if red else 'X'))
+    return ''.join(b[3] for b in sorted(found))
+
+def read(image):
+    a=cv2.resize(image,(1400,round(len(image)*1400/image.shape[1])))
+    if len(a)<745:
+        return '','',''
+    a=a[-789:]
+    b,g,r=cv2.split(a[638:707,600:800].astype(np.int16))
+    if np.mean((b>185)&(b-r>65)&(b>g))>.35:
+        raise ValueError('托管中，手牌被遮挡')
+    hand=row(a[-294:-113],True)
+    if not hand:
+        return '','',''
+    return hand,row(a[157:320,275:700],False),row(a[157:320,700:1125],False)
+
+def landlord(image):
+    # JJ classic table: the landlord wears a red cap, both farmers have grey hair.
+    a=cv2.resize(image,(1400,round(len(image)*1400/image.shape[1])))[-789:]
+    if len(a)<745:
+        return -1
+    hats=[]
+    cap_centers=[]
+    grey_hair=[]
+    crimson=[]
+    jackets=[]
+    for seat,(x,y) in enumerate([(90,399),(133,119),(1155,119)]):
+        b,g,r=cv2.split(a[y:y+65,x:x+100].astype(np.int16))
+        red=(r>160)&(r-g>95)&(r-b>65)
+        hats.append(np.count_nonzero(red))
+        grey_hair.append(np.count_nonzero((r>155)&(g>150)&(b>145)&(abs(r-b)<38)))
+        # Before bidding a dark profile picture may be surrounded by sunset.
+        # Opponent caps must also have a red jacket underneath.
+        jacket=True
+        if seat:
+            jb,jg,jr=cv2.split(a[y+65:y+135,x:x+100].astype(np.int16))
+            jacket=np.count_nonzero((jr>145)&(jg<90)&(jr-jb>60)&(jr-jg>95))>500
+        crimson.append(np.count_nonzero((red & (g<95))[:,15:85]) if jacket else 0)
+        if seat:
+            jackets.append(np.count_nonzero((jr>145)&(jg<90)&(jr-jb>60)&(jr-jg>95)))
+        # Sunset buildings beside a farmer can look red. The cap itself
+        # has a darker crimson center, unlike the orange skyline.
+        cap_centers.append(np.count_nonzero((red & (g<85) & (b>g+5))[:,15:90]))
+    # Confirm the two farmer avatars independently of the cap's blue tint.
+    # The red coat extends below the skyline even while the cap is animated.
+    if max(jackets)>1500 and min(jackets)<400 and grey_hair[0]>900:
+        return 1+int(np.argmax(jackets))
+    candidates=[i for i in range(3) if grey_hair[i]<500 and crimson[i]>450
+                and all(grey_hair[j]>950 for j in range(3) if j!=i)]
+    if len(candidates)==1:
+        return candidates[0]
+    if sorted(hats)[-2]>=500:
+        seat=int(np.argmax(cap_centers))
+        if hats[seat]>850 and cap_centers[seat]>400 and sorted(cap_centers)[-2]<250:
+            return seat
+    seat=int(np.argmax(hats))
+    return seat if sorted(hats)[-2]<500 and hats[seat]>850 and cap_centers[seat]>200 else -1
+
+def turn_state(image):
+    """Match the local countdown and button row, independent of card animations."""
+    a=cv2.resize(image,(1400,round(len(image)*1400/image.shape[1])))[-789:]
+    if len(a)<745:
+        return 'wait'
+    def button(x):
+        b,g,r=np.median(a[440:488,x:x+30],axis=(0,1))
+        if r>160 and 65<g<r-25 and r-b>120:
+            return 'gold'
+        if r>195 and max(b,g)<65:
+            return 'red'
+        if g>135 and g-r>45:
+            return 'green'
+        if min(b,g,r)>65 and max(b,g,r)-min(b,g,r)<15:
+            return 'grey'
+        return ''
+    if button(534) not in ('gold','red'):
+        return 'wait'
+    if button(285) in ('grey','gold') and button(930) in ('grey','green') and button(650) in ('gold','grey'):
+        return 'play'
+    if not button(285) and not button(930) and button(650)=='gold':
+        return 'forced'
+    return 'wait'
+
+user=ct.windll.user32
+gdi=ct.windll.gdi32
+for func in [user.FindWindowW,user.GetDC,gdi.CreateCompatibleDC,gdi.CreateCompatibleBitmap,gdi.SelectObject]:
+    func.restype=ct.c_void_p
+
+def visible_table(hwnd,w,h):
+    from PIL import ImageGrab
+    pt=wt.POINT()
+    if not user.ClientToScreen(hwnd,ct.byref(pt)):
+        raise ValueError('无法定位游戏')
+    region=(pt.x,pt.y,pt.x+w,pt.y+h)
+    image=np.array(ImageGrab.grab(region,all_screens=True))[:,:,::-1]
+    if user.GetForegroundWindow()!=hwnd.value:
+        raise ValueError('请将游戏切到前台')
+    return image
+
+
+def capture(window_only=False):
+    hwnd=wt.HWND(user.FindWindowW(None,'JJ斗地主'))
+    if not hwnd.value or user.IsIconic(hwnd):
+        raise ValueError('等待打开 JJ斗地主')
+    rect=wt.RECT()
+    user.GetClientRect(hwnd,ct.byref(rect))
+    w,h=rect.right,rect.bottom
+    if w<500 or h<300 or w*h>20000000:
+        raise ValueError('请放大游戏窗口')
+    if not window_only and user.GetForegroundWindow()==hwnd.value:
+        return visible_table(hwnd,w,h)
+    dc=wt.HDC(user.GetDC(hwnd))
+    buf=wt.HDC(gdi.CreateCompatibleDC(dc))
+    bmp=wt.HBITMAP(gdi.CreateCompatibleBitmap(dc,w,h))
+    old=ct.c_void_p(gdi.SelectObject(buf,bmp))
+    try:
+        img=np.empty((h,w,4),np.uint8)
+        if (not user.PrintWindow(hwnd,buf,3)
+                or gdi.GetBitmapBits(bmp,img.nbytes,ct.c_void_p(img.ctypes.data))!=img.nbytes
+                or np.std(img[h//3::12,::12,1])<5):
+            if window_only:
+                raise ValueError('窗口抓取失败，请关闭采集')
+            if user.GetForegroundWindow()!=hwnd.value:
+                raise ValueError('请将游戏切到前台')
+            return visible_table(hwnd,w,h)
+        return img[:,:,:3]
+    finally:
+        gdi.SelectObject(buf,old)
+        gdi.DeleteObject(bmp)
+        gdi.DeleteDC(buf)
+        user.ReleaseDC(hwnd,dc)
+
+

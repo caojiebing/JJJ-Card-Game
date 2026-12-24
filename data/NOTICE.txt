@@ -1,0 +1,13 @@
+JJAdvisor V6 — local Windows adaptation
+Card detection: https://github.com/pumpkinjw/jjdouzeroAuto
+Commit de818a607d3ee9070b6256fd51d23a6ccf1f2414
+Auto_JJ2/Recognition.py adapted in jj_recognition.py on 2026-12-24.
+Auto_JJ2/weights/cards.cfg and cards.weights unmodified.
+cards-v6.weights derived locally from cards.weights, fine-tuned classification
+channels of conv_36 with train_jj.py (2026-12-24).
+Root and subdirectory license texts: JJ-LICENSE.txt, Auto_JJ2-LICENSE.txt.
+Changes include vectorized inference, filtering, and corroboration against the local template reader.
+DouZero game rules and WP models: https://github.com/tianqiraf/DouZero_For_HappyDouDiZhu
+Commit c01062592f362cfb77d6af14a34c2cbcfa614fd2. Apache-2.0 license in LICENSE.
+Based on https://github.com/kwai/DouZero. Local numpy inference and WeChat JJ window interface.
+
