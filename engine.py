@@ -94,6 +94,21 @@ def remaining_cards(unseen, bar):
     return result
 
 
+def higher_pattern(pattern, possible):
+    kind=pattern['type']
+    rank=pattern['rank']
+    if kind in (1,2,3,6,7):
+        copies=kind if kind<=3 else 3
+        # Ignoring the kicker is conservative: a higher triple might be playable.
+        return any(r>rank and n>=copies for r,n in possible.items())
+    if kind in (8,9,10):
+        length=pattern['len']
+        # Runs stop at A. Neither 2 nor a joker can extend a run.
+        return any(all(possible[r]>=kind-7 for r in range(start,start+length))
+                   for start in range(rank+1,16-length))
+    return True
+
+
 def safe_finish(hand, moves, unseen, bar):
     """Lead an unbeatable move when the remainder can go out in one turn."""
     possible=remaining_cards(unseen,bar)
@@ -102,15 +117,16 @@ def safe_finish(hand, moves, unseen, bar):
     for move in moves:
         if not move:
             continue
-        kind=get_move_type(move)['type']
+        pattern=get_move_type(move)
+        kind=pattern['type']
         if kind==5:
             safe=True
         elif rocket:
             continue
         elif kind==4:
             safe=move[0]>largest_bomb
-        elif kind in (1,2,3) and not largest_bomb:
-            safe=not any(r>move[0] and n>=kind for r,n in possible.items())
+        elif kind in (1,2,3,6,7,8,9,10) and not largest_bomb:
+            safe=not higher_pattern(pattern,possible)
         else:
             continue
         if safe:
@@ -210,7 +226,7 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None):
         if pools:
             result=evaluate(hand,moves,seat,left,right,pools,remaining[1])
             if result:
-                wins,total=result
+                wins,_=result
                 if max(wins)>wins[idx]:
                     idx=max(range(len(moves)),key=lambda j:(wins[j],values[j]))
     return show(info.legal_actions[idx]) or '不出'

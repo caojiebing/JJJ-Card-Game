@@ -225,7 +225,7 @@ FONT='Microsoft YaHei UI'
 class Window:
     def __init__(self,root):
         self.root=root
-        root.title('出牌助手 V6.8')
+        root.title('出牌助手 V6.9')
         root.attributes('-topmost',True)
         root.resizable(False,False)
         root.configure(bg=BG)
@@ -329,7 +329,7 @@ class Window:
 
     def collection_changed(self):
         self.collector.previous=None
-        self.root.title('出牌助手 V6.8 · 本地采集中' if self.collect.get() else '出牌助手 V6.8')
+        self.root.title('出牌助手 V6.9 · 本地采集中' if self.collect.get() else '出牌助手 V6.9')
 
     def switch_model(self,event=None):
         jj_recognition.active_model=self.models[self.model.current()]
