@@ -32,7 +32,8 @@ for scale in (1,.8,2/3):
         msg=stable(session,frame)
         print(i,msg)
         assert msg==expected,(frame,msg)
-    assert len(session.history)==2
+    # No wait frame between 12 and 27. The missing 2 still belongs to us.
+    assert session.history==[([7],[14],[17]),([20],[],[30]),([],[],[5,5])]
     assert stable(session,(('34567','',''),1,'play'))=='出 3 4 5 6 7'
     assert not session.history
     assert stable(session,(('44','','33'),2,'play'))=='出 4 4'

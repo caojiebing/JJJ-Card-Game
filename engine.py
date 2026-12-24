@@ -8,9 +8,14 @@ if not getattr(sys, 'frozen', False):
 from douzero.env.game import GameEnv, RealCard2EnvCard, EnvCard2RealCard, AllEnvCard, bombs
 from douzero.env.env import get_obs
 from douzero.env.move_detector import get_move_type
+from endgame import evaluate
 
 DATA = Path(__file__).parent/'data'
 ROLES = ['landlord','landlord_down','landlord_up']
+
+
+class HistoryConflict(ValueError):
+    """Known past actions contradict the current observation."""
 DECK = Counter(AllEnvCard)
 BAR_RANKS = (17,14,13,12,11,10,9,8,7,6,5,4,3)
 
@@ -46,6 +51,31 @@ def scores(role, obs):
         if j<6:
             np.maximum(a,0,out=a)
     return a.ravel()
+
+def bid_score(hand, minimum):
+    """Classic three-player bidding before the three bottom cards are revealed."""
+    ranks=Counter(hand)
+    if len(hand)!=17 or ranks-DECK or minimum not in (1,2,3):
+        raise ValueError('请核对叫分手牌')
+    rocket=ranks[20] and ranks[30]
+    bombs_in_hand=sum(n==4 for n in ranks.values())
+    # Count controls and reward connected ranks. A bomb counts as one unit.
+    strength=2.4*ranks[30]+1.6*ranks[20]+1.25*rocket+3.5*bombs_in_hand
+    strength+=sum(weight*ranks[r] for r,weight in [(17,1.25),(14,.55),(13,.2)]
+                  if ranks[r]<4)
+    run=pairs=0
+    longest=longest_pairs=0
+    for rank in range(3,15):
+        run=run+1 if 0<ranks[rank]<4 else 0
+        pairs=pairs+1 if 2<=ranks[rank]<4 else 0
+        longest=max(longest,run)
+        longest_pairs=max(longest_pairs,pairs)
+    strength+=.65*(longest>=5)+.45*(longest_pairs>=3)
+    strength+=.35*sum(n==3 for n in ranks.values())
+    strength-=.22*max(0,sum(n==1 and r<11 for r,n in ranks.items())-3)
+    score=3 if strength>=5.6 else 2 if strength>=4.3 else 1 if strength>=3.25 else 0
+    return score if score>=minimum else 0
+
 
 def remaining_cards(unseen, bar):
     """Only narrow the unseen pool when the game counter agrees with known plays."""
@@ -89,6 +119,25 @@ def safe_finish(hand, moves, unseen, bar):
                 return move
 
 
+def late_pools(unseen, bar, sizes):
+    """Reject missing, contradictory or incomplete rank counts."""
+    if not sizes or not bar or len(bar)!=14 or None in bar or min(sizes)<1:
+        return ()
+    if sum(sizes)!=sum(bar) or sum(bar)>8:
+        return ()
+    ranks=[]
+    for rank,n in zip(BAR_RANKS,bar[1:]):
+        if not 0<=n<=unseen[rank]:
+            return ()
+        ranks.extend([rank]*n)
+    jokers=[j for j in (20,30) if unseen[j]]
+    if not 0<=bar[0]<=len(jokers):
+        return ()
+    if bar[0]==1:
+        return tuple(tuple(sorted(ranks+[j])) for j in jokers)
+    return (tuple(sorted(ranks+(jokers if bar[0] else []))),)
+
+
 def suggest(hand, left, right, seat, history=(), bar=None, remaining=None):
     # Clockwise play: self, right, left. A visible left play takes precedence.
     if not 1<=len(hand)<=20 or Counter(hand+left+right)-DECK:
@@ -115,17 +164,19 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None):
         info.played_cards[role].extend(mine)
     seen=Counter(hand+sum(info.played_cards.values(),[]))
     if seen-DECK:
-        raise ValueError('牌局记录不一致')
+        raise HistoryConflict('牌局记录不一致')
     unseen=DECK-seen
     info.other_hand_cards = sorted(remaining_cards(unseen,bar).elements())
     info.num_cards_left_dict = {r:(20 if r=='landlord' else 17)-len(m)
                                 for r,m in info.played_cards.items()}
     info.num_cards_left_dict[role] = len(hand)
-    if remaining and bar and len(bar)==14 and sum(remaining)==sum(bar):
-        if all(0<n<=info.num_cards_left_dict[player] for player,n in zip((L,R),remaining)):
-            info.num_cards_left_dict[L],info.num_cards_left_dict[R]=remaining
+    reliable=bool(remaining and bar and len(bar)==14 and None not in bar
+                  and sum(remaining)==sum(bar)
+                  and all(0<n<=info.num_cards_left_dict[p] for p,n in zip((L,R),remaining)))
+    if reliable:
+        info.num_cards_left_dict[L],info.num_cards_left_dict[R]=remaining
     if min(info.num_cards_left_dict.values())<=0:
-        raise ValueError('请检查地主位置和剩余牌')
+        raise HistoryConflict('请检查地主位置和剩余牌')
     info.bomb_num = sum(m in bombs for m in env.card_play_action_seq)
     if hand in info.legal_actions:
         return show(hand)
@@ -139,12 +190,12 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None):
     # When the landlord leads a single with one card left, passing can hand
     # them the next lead. Cover as high as possible without splitting a bomb.
     moves=info.legal_actions
-    if (remaining and role!='landlord' and info.num_cards_left_dict['landlord']==1
+    if (reliable and role!='landlord' and info.num_cards_left_dict['landlord']==1
             and len(info.last_move)==1 and (L if left else R)=='landlord'):
         singles=[m for m in moves if len(m)==1 and hand.count(m[0])<4
                  and not (m[0] in (20,30) and 20 in hand and 30 in hand)]
         if singles:
-            return show(max(singles))
+            idx=moves.index(max(singles))
     # Keep a bomb or rocket intact when another move scores almost as well.
     protected={rank for bomb in bombs if not Counter(bomb)-Counter(hand) for rank in bomb}
     if protected and protected.intersection(moves[idx]) and moves[idx] not in bombs:
@@ -154,5 +205,13 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None):
             if not protected.intersection(moves[j]):
                 idx=int(j)
                 break
+    if reliable and len(hand)+sum(remaining)<=15 and len(moves)>1:
+        pools=late_pools(unseen,bar,remaining)
+        if pools:
+            result=evaluate(hand,moves,seat,left,right,pools,remaining[1])
+            if result:
+                wins,total=result
+                if max(wins)>wins[idx]:
+                    idx=max(range(len(moves)),key=lambda j:(wins[j],values[j]))
     return show(info.legal_actions[idx]) or '不出'
 

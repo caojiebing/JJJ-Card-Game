@@ -143,6 +143,14 @@ def turn_state(image):
         if min(b,g,r)>65 and max(b,g,r)-min(b,g,r)<15:
             return 'grey'
         return ''
+    # The four call-score buttons overlap the forced-pass countdown.
+    # A grey lower bid has already been ruled out by another player.
+    blue,green,red=np.median(a[440:482,225:255],axis=(0,1))
+    if red>145 and max(blue,green)<60 and button(1000)=='gold':
+        offers=(button(492),button(754))
+        bidding={('gold','gold'):'bid1',('grey','gold'):'bid2',('grey','grey'):'bid3'}
+        if offers in bidding:
+            return bidding[offers]
     if button(534) not in ('gold','red'):
         return 'wait'
     if button(285) in ('grey','gold') and button(930) in ('grey','green') and button(650) in ('gold','grey'):

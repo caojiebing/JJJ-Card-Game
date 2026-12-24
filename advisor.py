@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from engine import cards, suggest, get_move_type, show
+from engine import cards, suggest, get_move_type, show, bid_score, HistoryConflict
 from vision import capture, read, user, landlord, turn_state
 from counter import CardCounter, LABELS, read_bar, read_seats
 from jj_recognition import recognize
@@ -17,9 +17,16 @@ from train_jj import retrain
 def inspect_table(image=None):
     if image is None:
         image=capture()
-    seat=landlord(image)
-    values=recognize(image,read(image),seat)
-    return values,seat,turn_state(image)
+    return analyze_table(image,read(image))
+
+
+def analyze_table(image,templates):
+    state=turn_state(image)
+    seat=-1 if state.startswith('bid') else landlord(image)
+    values=recognize(image,templates,seat)
+    if state.startswith('bid'):
+        values=values[0],'',''
+    return values,seat,state
 
 
 def screenshot_table(image):
@@ -47,23 +54,54 @@ class Advisor:
         self.seat=-1
         self.history=[]
         self.last=None
+        self.last_sizes=None
+        self.gaps=False
+        self.incomplete=False
+        self.observed=[set(),set()]
         self.previous=None
         self.forced_values=None
         self.between=False
         self.message='等待发牌'
 
+    def recover_moves(self,left,right,remaining):
+        # A play can disappear before the local buttons light up. Only use a
+        # rank sequence actually seen and confirmed by that seat's card loss.
+        moves=[left,right]
+        if self.last_sizes and remaining:
+            for i,move in enumerate(moves):
+                lost=self.last_sizes[i]-remaining[i]
+                if lost<=0 or len(move)>=lost:
+                    continue
+                matches=[m for m in self.observed[i] if len(m)==lost and m.startswith(move)]
+                if len(matches)==1:
+                    moves[i]=matches[0]
+        return tuple(moves)
+
     def update(self, frame, bar=None, remaining=None):
         values,seat,state=frame
         hand,left,right=values
+        if state.startswith('bid'):
+            if len(hand)!=17 or '?' in hand:
+                self.previous=None
+                return '等待手牌完整'
+            if self.previous!=frame:
+                self.previous=frame
+                return '识别中'
+            score=bid_score(cards(hand),int(state[-1]))
+            return f'建议叫 {score} 分' if score else '建议不叫'
         if not hand or seat<0:
             self.previous=None
-            if seat<0 and (not hand or len(hand)==17):
+            if seat<0 and bar is None and (not hand or len(hand)==17):
                 self.reset()
             return '等待发牌' if not hand else '等待确认地主'
         if seat!=self.seat:
             self.reset()
             self.seat=seat
         if state=='wait':
+            if self.last:
+                for side,move in enumerate((left,right)):
+                    if move and '?' not in move and get_move_type(cards(move))['type']!=15:
+                        self.observed[side].add(move)
             # A short forced pass may end before a second row is revealed.
             if self.forced_values and '?' not in ''.join(values):
                 old_hand,old_left,old_right=self.forced_values
@@ -83,30 +121,65 @@ class Advisor:
             self.previous=frame
             if state!='forced':
                 return '识别中'
-        self.forced_values=values if state=='forced' else None
+        if self.between:
+            left,right=self.recover_moves(left,right,remaining)
+            values=hand,left,right
         current=tuple(map(cards,values))
         h,l,r=current
-        if self.last==current and not self.between:
-            return self.message
+        same_counts=not remaining or not self.last_sizes or remaining==self.last_sizes
+        if self.last==current and same_counts:
+            # A grey button animation may briefly look like a forced pass.
+            # Re-evaluate when the playable buttons appear, without logging
+            # the same three players twice.
+            self.between=False
+            if self.forced_values and state=='play':
+                self.forced_values=None
+            else:
+                return self.message
+        before=Counter(self.last[0]) if self.last else Counter()
+        after=Counter(h)
+        if (self.last and self.last[1:]==(l,r) and after<before and same_counts
+                and (state=='forced' or not self.between)):
+            # Our cards have disappeared but the previous table is still up.
+            # Wait for the next turn before committing the actual difference.
+            self.between=True
+            self.previous=None
+            return '等待你的回合'
+        self.forced_values=values if state=='forced' else None
+        if self.last and self.last[1:]!=(l,r) and (not same_counts or after<before):
+            self.between=True
         if self.last:
-            old,old_l,old_r=self.last
-            if Counter(h)-Counter(old):
+            _,old_l,old_r=self.last
+            if after-before:
                 self.history.clear()
+                self.gaps=False
             elif self.between:
-                played=sorted((Counter(old)-Counter(h)).elements())
+                played=sorted((before-after).elements())
                 if get_move_type(played)['type']!=15:
                     self.history.append((old_r,old_l,played))
                 else:
-                    self.history.clear()
+                    self.gaps=True
+        self.observed=[set(),set()]
+        self.incomplete=False
+        if remaining:
+            for position,side,visible in ((1,1,l),(2,0,r)):
+                recorded=sum(len(turn[side]) for turn in self.history)+len(visible)
+                if recorded+remaining[position-1]!=(20 if seat==position else 17):
+                    self.incomplete=True
+        self.last_sizes=remaining
         self.between=False
         if state=='forced':
             message='要不起'
         else:
-            try:
-                message=suggest(h,l,r,seat,self.history,bar,remaining)
-            except ValueError:
-                self.history.clear()
-                message=suggest(h,l,r,seat,bar=bar,remaining=remaining)
+            while True:
+                try:
+                    message=suggest(h,l,r,seat,self.history,bar,remaining)
+                    break
+                except HistoryConflict:
+                    if not self.history:
+                        raise
+                    self.history.pop(0)
+                    self.gaps=True
             if message=='不出':
                 message='建议过牌'
             elif message!='要不起':
@@ -119,10 +192,9 @@ class Advisor:
 def scan_window(collect=False):
     image=capture(window_only=True) if collect else capture()
     templates=read(image)
-    seat=landlord(image)
-    frame=recognize(image,templates,seat),seat,turn_state(image)
+    frame=analyze_table(image,templates)
     bar=read_bar(image)
-    return frame,bar,image if collect else None,templates,read_seats(image,seat,bar)
+    return frame,bar,image if collect else None,templates,read_seats(image,frame[1],bar)
 
 
 class Vote:
@@ -153,7 +225,7 @@ FONT='Microsoft YaHei UI'
 class Window:
     def __init__(self,root):
         self.root=root
-        root.title('出牌助手 V6.6')
+        root.title('出牌助手 V6.8')
         root.attributes('-topmost',True)
         root.resizable(False,False)
         root.configure(bg=BG)
@@ -257,7 +329,7 @@ class Window:
 
     def collection_changed(self):
         self.collector.previous=None
-        self.root.title('出牌助手 V6.6 · 本地采集中' if self.collect.get() else '出牌助手 V6.6')
+        self.root.title('出牌助手 V6.8 · 本地采集中' if self.collect.get() else '出牌助手 V6.8')
 
     def switch_model(self,event=None):
         jj_recognition.active_model=self.models[self.model.current()]
@@ -415,6 +487,13 @@ class Window:
     def apply(self,frame,bar,remaining=None):
         values,seat,state=frame
         hand=values[0]
+        if state.startswith('bid'):
+            if self.confirmed_seat>=0 or self.session.seat>=0:
+                self.reset()
+            seat=-1
+            frame=(hand,'',''),seat,state
+            values=frame[0]
+            bar=None
         # Carry a confirmed seat through animation only within the same deal.
         # The game counter disappears on bidding and settlement.
         if not hand or (bar is None and state=='wait' and seat<0):
@@ -443,6 +522,8 @@ class Window:
                 var.set(value)
         self.counter.update(frame,bar)
         if '?' in ''.join(values):
+            if state=='wait' and seat==self.session.seat and self.session.last:
+                self.session.update(frame)
             self.session.previous=None
             self.status.set('待核对')
             self.result.set('牌面不清，请核对')
@@ -455,6 +536,11 @@ class Window:
         self.result.set(message)
         identity=('我方地主','左家地主','右家地主')[seat] if seat>=0 else '身份待定'
         self.status.set(f'{identity} · 手牌 {len(values[0])} 张')
+        if self.session.history or self.session.gaps or self.session.incomplete:
+            note='记录不全' if self.session.gaps or self.session.incomplete else '已记'
+            self.status.set(f'{identity} · {note} {len(self.session.history)} 轮')
+        if state.startswith('bid'):
+            self.status.set(('可叫 1–3 分','可叫 2–3 分','仅可叫 3 分')[int(state[-1])-1])
         self.render()
 
     def scan(self):
