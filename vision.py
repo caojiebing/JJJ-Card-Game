@@ -3,6 +3,7 @@ from ctypes import wintypes as wt
 import cv2
 import numpy as np
 from engine import DATA
+from table_image import table_pixels
 
 with np.load(DATA/'glyphs.npz') as f:
     ranks = [k[0] for k in f.files]
@@ -73,10 +74,9 @@ def row(area, mine):
     return ''.join(b[3] for b in sorted(found))
 
 def read(image):
-    a=cv2.resize(image,(1400,round(len(image)*1400/image.shape[1])))
+    a=table_pixels(image)
     if len(a)<745:
         return '','',''
-    a=a[-789:]
     b,g,r=cv2.split(a[638:707,600:800].astype(np.int16))
     if np.mean((b>185)&(b-r>65)&(b>g))>.35:
         raise ValueError('托管中，手牌被遮挡')
@@ -87,7 +87,7 @@ def read(image):
 
 def landlord(image):
     # JJ classic table: the landlord wears a red cap, both farmers have grey hair.
-    a=cv2.resize(image,(1400,round(len(image)*1400/image.shape[1])))[-789:]
+    a=table_pixels(image)
     if len(a)<745:
         return -1
     hats=[]
@@ -129,7 +129,7 @@ def landlord(image):
 
 def turn_state(image):
     """Match the local countdown and button row, independent of card animations."""
-    a=cv2.resize(image,(1400,round(len(image)*1400/image.shape[1])))[-789:]
+    a=table_pixels(image)
     if len(a)<745:
         return 'wait'
     def button(x):
@@ -152,6 +152,11 @@ def turn_state(image):
         if offers in bidding:
             return bidding[offers]
     if button(534) not in ('gold','red'):
+        # The centered teal replay button with white text belongs to settlement.
+        replay=a[-142:-71,575:826].astype(np.int16)
+        b,g,r=cv2.split(replay)
+        if np.mean((g-r>65)&(g>130)&(b>100))>.52 and np.mean(replay.min(axis=2)>175)>.07:
+            return 'settled'
         return 'wait'
     if button(285) in ('grey','gold') and button(930) in ('grey','green') and button(650) in ('gold','grey'):
         return 'play'
@@ -177,6 +182,20 @@ def visible_table(hwnd,w,h):
 
 
 def capture(window_only=False):
+    # Use physical client coordinates across monitors with different DPI.
+    set_dpi=getattr(user,'SetThreadDpiAwarenessContext',None)
+    if not set_dpi:
+        return _capture(window_only)
+    set_dpi.restype=ct.c_void_p
+    previous=set_dpi(ct.c_void_p(-4))
+    try:
+        return _capture(window_only)
+    finally:
+        if previous:
+            set_dpi(ct.c_void_p(previous))
+
+
+def _capture(window_only):
     hwnd=wt.HWND(user.FindWindowW(None,'JJ斗地主'))
     if not hwnd.value or user.IsIconic(hwnd):
         raise ValueError('等待打开 JJ斗地主')
@@ -209,3 +228,58 @@ def capture(window_only=False):
         user.ReleaseDC(hwnd,dc)
 
 
+
+# Masks of the 2–15 second turn clock, normalized to the 1400px table.
+with np.load(DATA/'turn_clock.npz') as clock:
+    clock_masks=clock['digits']
+    # A single 1 uses the same centered glyph as either digit of 11.
+    one=np.zeros_like(clock_masks[0])
+    one[:,14:28]=clock_masks[9,:,8:22]
+    clock_masks=np.concatenate(([one],clock_masks))
+
+
+def turn_seconds(table):
+    if len(table)<745:
+        return None
+    green=table[440:490,532:596,1]
+    # Normalize locally: the rest of the table can be bright during a dim clock animation.
+    peak=float(np.percentile(green,98))
+    if peak<100:
+        return None
+    tile=(green>min(180,peak*.74)).astype(np.uint8)
+    direct=_clock_value(tile)
+    if direct is not None:
+        return direct
+    # Allow small shifts from window scaling, with stricter match criteria.
+    wide=(table[434:496,522:606,1]>min(180,peak*.74)).astype(np.uint8)
+    return _clock_value(wide,.88,.05)
+
+
+def _clock_value(tile,threshold=.84,margin=.035):
+    scores=[cv2.matchTemplate(tile,m,cv2.TM_CCORR_NORMED).max() for m in clock_masks]
+    best=int(np.argmax(scores))
+    if scores[best]>=threshold and scores[best]-sorted(scores)[-2]>margin:
+        return best+1
+    return None
+
+
+def bottom_cards(table):
+    """Read the three public cards only. The neighboring counter is never read."""
+    if len(table)<745:
+        return ''
+    result=''
+    for x in (352,396,439):
+        tile=table[22:50,x+1:x+26,1]
+        lo,hi=int(tile.min()),int(tile.max())
+        if hi-lo<48:
+            return ''
+        mask=(tile<(lo+hi)/2).astype(np.uint8)*255
+        a,b,w,h=cv2.boundingRect(mask)
+        if not (8<=w<=23 and 20<=h<=28):
+            return ''
+        rank=identify(mask[b:b+h,a:a+w],False)
+        # The small vertical joker artwork is ambiguous in this crop.
+        if rank in '?DX':
+            return ''
+        result+=rank
+    return result

@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 from collections import Counter
 from engine import DATA, DECK, cards, get_move_type
+from table_image import table_pixels
 
 LABELS = '3456789TJQKA2XD'
 net_lock=Lock()
@@ -115,15 +116,36 @@ def combine(area, template, mine):
     return '?'
 
 
-def recognize(image, templates, seat):
-    a=cv2.resize(image,(1400,round(len(image)*1400/image.shape[1])))[-789:]
+class RowCache:
+    """One previous crop per seat, owned by the live scan worker."""
+    def __init__(self):
+        self.rows={}
+
+    def read(self,index,area,template):
+        key=(active_model,template)
+        previous=self.rows.get(index)
+        if previous and previous[0]==key and previous[1].shape==area.shape:
+            if cv2.norm(previous[1],area,cv2.NORM_INF)==0:
+                return previous[2]
+        result=combine(area,template,index==0)
+        if key[0]==active_model:
+            self.rows[index]=(key,area.copy(),result)
+        return result
+
+
+def recognize(image, templates, seat, cache=None, *, bidding=False):
+    a=table_pixels(image)
     if len(a)<745 or (not templates[0] and seat<0):
         return ('','','')
-    hand=combine(a[-300:],templates[0],True)
+    def decode(index,area):
+        if cache is not None:
+            return cache.read(index,area,templates[index])
+        return combine(area,templates[index],index==0)
+    hand=decode(0,a[-300:])
     if not hand:
         return ('','','')
-    left=combine(a[134:344,260:700],templates[1],False)
-    right=combine(a[134:344,700:1150],templates[2],False)
+    left='' if bidding else decode(1,a[134:344,260:700])
+    right='' if bidding else decode(2,a[134:344,700:1150])
     if '?' in hand+left+right:
         return hand,left,right
     if (len(hand)>(17 if seat>0 else 20) or Counter(cards(hand+left+right))-DECK

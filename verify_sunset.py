@@ -1,7 +1,8 @@
 """Regression for 20261224_161626.mp4. Run with the local recording path."""
 import sys
 import cv2
-from advisor import Advisor, inspect_table, landlord, read_bar
+from counter import read_bar
+from advisor import Advisor, inspect_table, landlord
 
 video=cv2.VideoCapture(sys.argv[1])
 assert video.isOpened()

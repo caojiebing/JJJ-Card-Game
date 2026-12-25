@@ -1,7 +1,8 @@
 """Run after replay61.py <recording> 5. Labels refer to the wood-table clip."""
 import json
 from pathlib import Path
-from advisor import CardCounter, Advisor
+from counter import CardCounter
+from advisor import Advisor
 
 expected = {
     0.2: ('XAKKQQQJTT9765543','','44433','play',32),

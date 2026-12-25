@@ -1,7 +1,8 @@
 import sys
 from collections import Counter
 import cv2
-from advisor import inspect_table,Advisor,CardCounter,read_bar,screenshot_table
+from counter import CardCounter, read_bar
+from advisor import inspect_table, Advisor, screenshot_table
 
 def replay(path,rate):
     v=cv2.VideoCapture(path)
