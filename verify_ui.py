@@ -1,4 +1,6 @@
 import cv2
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import advisor
 from unittest.mock import patch
 from tkinter import Tk
@@ -56,7 +58,8 @@ source=[image(6)]
 passed=[]
 def check():
     assert app.result.get()=='建议过牌',app.result.get()
-    assert tuple(int(w.cget('text')) for w in app.numbers)==read_bar(source[0])
+    assert app.counter.estimated and '上限' in app.count.get()
+    assert sum(int(w.cget('text')) for w in app.numbers)==33
     size=root.winfo_geometry()
     ImageGrab.grab(window=root.winfo_id()).save('build/preview5.png')
     app.more.invoke()
@@ -82,7 +85,8 @@ def check():
         passed.append(True)
         root.destroy()
     root.after(1400,finish)
-with patch.object(advisor,'capture',side_effect=lambda:source[0]):
+with TemporaryDirectory() as tmp,patch.object(advisor,'SAMPLE_DIR',Path(tmp)/'samples'), \
+        patch.object(advisor,'capture',side_effect=lambda:source[0]):
     app=advisor.Window(root)
     root.after(1800,check)
     root.after(6500,root.destroy)

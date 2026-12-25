@@ -58,7 +58,7 @@ class Collector:
     def observe(self,image,frame,bar,templates):
         values,seat,state=frame
         uncertain='?' in ''.join(values) or templates!=values
-        # The known JJ counter header and the two consecutive frames guard
+        # Seat counts or local card counts and two consecutive frames guard
         # against capturing an unrelated window or an animation.
         if seat<0 or bar is None or not values[0]:
             self.previous=None

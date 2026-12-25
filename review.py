@@ -2,6 +2,7 @@
 import json
 import tkinter as tk
 from tkinter import ttk
+from advisor_theme import BG, INK, SOFT, WARN
 from collections import Counter
 
 from PIL import Image, ImageTk
@@ -40,20 +41,20 @@ class Review:
         self.window.transient(parent)
         self.window.resizable(False,False)
         self.window.grab_set()
-        self.window.configure(bg='white',padx=12,pady=12)
-        self.picture=tk.Label(self.window,bg='white')
+        self.window.configure(bg=BG,padx=12,pady=12)
+        self.picture=tk.Label(self.window,bg=BG)
         self.picture.pack()
         self.fields=[]
         for name in ['手牌','左家','右家']:
-            row=tk.Frame(self.window,bg='white')
+            row=tk.Frame(self.window,bg=BG)
             row.pack(fill='x',pady=3)
-            tk.Label(row,text=name,bg='white').pack(side='left')
+            tk.Label(row,text=name,bg=BG,fg=INK).pack(side='left')
             var=tk.StringVar()
             self.fields.append(var)
             ttk.Entry(row,textvariable=var,font=('Consolas',13)).pack(side='left',fill='x',expand=True,padx=8)
-        row=tk.Frame(self.window,bg='white')
+        row=tk.Frame(self.window,bg=BG)
         row.pack(fill='x',pady=5)
-        self.status=tk.Label(row,bg='white',fg='#90520A')
+        self.status=tk.Label(row,bg=BG,fg=WARN)
         self.status.pack(side='left')
         for title,action in [('确认标注','train'),('留作验证','validation'),('排除','ignore'),('跳过','skip')]:
             ttk.Button(row,text=title,command=lambda act=action:self.submit(act)).pack(side='right',padx=2)
@@ -67,7 +68,7 @@ class Review:
         self.meta=json.loads(path.read_text(encoding='utf8'))
         self.window.title('牌面复核 · 剩余 %d'%len(self.items))
         with Image.open(path.with_suffix('.png')) as image:
-            view=Image.new('RGB',(1400,385),'#142B43')
+            view=Image.new('RGB',(1400,385),SOFT)
             view.paste(image.crop((280,155,1120,320)),(280,0))
             view.paste(image.crop((0,515,1400,716)),(0,180))
             view.thumbnail((min(980,self.window.winfo_screenwidth()-60),400))

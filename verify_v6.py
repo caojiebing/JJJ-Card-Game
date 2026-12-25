@@ -37,7 +37,7 @@ with TemporaryDirectory() as tmp:
     assert not sample[716:].any() and not sample[155:320,:280].any()
     assert corrected(['D22AKQJ1010','44','33'])==['D22AKQJTT','44','33']
     root=tk.Tk()
-    with patch('advisor.capture',return_value=image):
+    with patch('advisor.capture',return_value=image),patch('advisor.SAMPLE_DIR',Path(directory)/'test-samples'):
         app=Window(root)
         assert not app.collect.get()
         app.edit()
@@ -59,8 +59,12 @@ with TemporaryDirectory() as tmp:
         view.submit('validation')
         assert not pending(directory)
         assert json.loads(file.read_text(encoding='utf8'))['split']=='validation'
+        previous=app.session.last
         app.model.current(1)
         app.switch_model()
+        assert app.pending_model=='cards.weights' and app.session.last==previous
+        assert jj_recognition.active_model=='cards-v6.weights'
+        app.reset()
         assert jj_recognition.active_model=='cards.weights'
         app.model.current(0)
         app.switch_model()
