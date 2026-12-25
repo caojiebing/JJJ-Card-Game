@@ -1,14 +1,19 @@
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor, BrokenExecutor, wait
+from threading import Event
+import os
 from pathlib import Path
 from functools import lru_cache
+from random import Random
+from time import perf_counter
 import sys
 import numpy as np
 if not getattr(sys, 'frozen', False):
     sys.path.insert(0, str(Path(__file__).parent/'upstream'))
 from douzero.env.game import GameEnv, RealCard2EnvCard, EnvCard2RealCard, AllEnvCard, bombs
-from douzero.env.env import get_obs
+from douzero.env.env import get_obs, _cards2array
 from douzero.env.move_detector import get_move_type
-from endgame import evaluate
+from endgame import allocations, evaluate, legal, remove
 
 DATA = Path(__file__).parent/'data'
 ROLES = ['landlord','landlord_down','landlord_up']
@@ -33,21 +38,42 @@ def weights(role):
     with np.load(DATA/(role+'.npz'),allow_pickle=False) as f:
         return dict(f)
 
-# NumPy implementation of upstream/douzero/dmc/models.py. All actions share history.
-def scores(role, obs):
-    w = weights(role)
+def _history_state(w,history):
     h = c = np.zeros(128,np.float32)
     bias = w['lstm.bias_ih_l0'] + w['lstm.bias_hh_l0']
-    for x in obs['z_batch'][0] @ w['lstm.weight_ih_l0'].T + bias:
+    for x in history @ w['lstm.weight_ih_l0'].T + bias:
         gates = x + w['lstm.weight_hh_l0'] @ h
-        i,f,g,o = np.split(gates,4)
+        i,f,g,o = gates.reshape(4,128)
         c = c/(1+np.exp(-f)) + np.tanh(g)/(1+np.exp(-i))
         h = np.tanh(c)/(1+np.exp(-o))
+    return h
+
+
+@lru_cache(maxsize=1024)
+def _worker_history(role,sequence):
+    # Different hidden hands often follow the same public sequence.
+    z=np.zeros((15,54),np.float32)
+    if sequence:
+        z[-len(sequence):]=[_encoded(m) for m in sequence]
+    return _history_state(weights(role),z.reshape(5,162))
+
+
+# NumPy implementation of upstream/douzero/dmc/models.py. All actions share history.
+def scores(role, obs, *, small_batch=False):
+    w = weights(role)
+    h=(_worker_history(role,obs['sequence']) if 'sequence' in obs
+       else _history_state(w,obs['z_batch'][0]))
     a = obs['x_batch']
     a = np.hstack((np.broadcast_to(h,(len(a),128)),a))
     for j in range(1,7):
         key = 'dense%d.'%j
-        a = a @ w[key+'weight'].T + w[key+'bias']
+        matrix=w[key+'weight']
+        if small_batch and j<6:
+            # Avoid packing a large matrix for just a few candidate rows.
+            a=(matrix @ a[:,:,None])[:,:,0]
+        else:
+            a=a @ matrix.T
+        a+=w[key+'bias']
         if j<6:
             np.maximum(a,0,out=a)
     return a.ravel()
@@ -74,11 +100,14 @@ def bid_score(hand, minimum):
     strength+=.35*sum(n==3 for n in ranks.values())
     strength-=.22*max(0,sum(n==1 and r<11 for r,n in ranks.items())-3)
     score=3 if strength>=5.6 else 2 if strength>=4.3 else 1 if strength>=3.25 else 0
+    # Connected low cards alone rarely buy back the lead before the bottom is known.
+    if score in (1,2) and not bombs_in_hand and sum(r>=17 for r in hand)<2:
+        score-=1
     return score if score>=minimum else 0
 
 
 def remaining_cards(unseen, bar):
-    """Only narrow the unseen pool when the game counter agrees with known plays."""
+    """Only narrow the unseen pool when supplied counts agree with known plays."""
     if not bar or len(bar) not in (5,14):
         return unseen
     result=unseen.copy()
@@ -135,11 +164,11 @@ def safe_finish(hand, moves, unseen, bar):
                 return move
 
 
-def late_pools(unseen, bar, sizes):
+def late_pools(unseen, bar, sizes, limit=8):
     """Reject missing, contradictory or incomplete rank counts."""
     if not sizes or not bar or len(bar)!=14 or None in bar or min(sizes)<1:
         return ()
-    if sum(sizes)!=sum(bar) or sum(bar)>8:
+    if sum(sizes)!=sum(bar) or sum(bar)>limit:
         return ()
     ranks=[]
     for rank,n in zip(BAR_RANKS,bar[1:]):
@@ -154,7 +183,21 @@ def late_pools(unseen, bar, sizes):
     return (tuple(sorted(ranks+(jokers if bar[0] else []))),)
 
 
-def suggest(hand, left, right, seat, history=(), bar=None, remaining=None):
+@lru_cache(maxsize=512)
+def finish_groups(rest):
+    """Possible leads if we regain control. This is not a guaranteed win."""
+    moves=legal(rest,())
+    allowed=set(moves)
+    if rest in allowed:
+        return (rest,)
+    for move in moves:
+        other=remove(rest,move)
+        if other and other in allowed:
+            return move,other
+    return ()
+
+
+def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=()):
     # Clockwise play: self, right, left. A visible left play takes precedence.
     if not 1<=len(hand)<=20 or Counter(hand+left+right)-DECK:
         raise ValueError('请核对张数和重复牌')
@@ -194,40 +237,715 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None):
     if min(info.num_cards_left_dict.values())<=0:
         raise HistoryConflict('请检查地主位置和剩余牌')
     info.bomb_num = sum(m in bombs for m in env.card_play_action_seq)
+    if trace is not None:
+        trace.update(role=role,target=show(info.last_move),legal=len(info.legal_actions),
+                     reliable=reliable,sizes=info.num_cards_left_dict,
+                     unseen=show(info.other_hand_cards),reason='model')
+    # Only cards not yet accounted for by landlord plays are guaranteed.
+    known=Counter(bottom)-Counter(info.played_cards['landlord'])
+    available=Counter(info.other_hand_cards) if seat else Counter(hand)
+    if known-available or sum(known.values())>info.num_cards_left_dict['landlord']:
+        if trace is not None:
+            trace['bottom_conflict']=True
+        known.clear()
+    info.three_landlord_cards=sorted(known.elements()) if seat else []
+    if trace is not None:
+        trace.update(hand=show(hand),bottom=show(bottom),known=show(info.three_landlord_cards) if reliable else '',
+                     bombs=info.bomb_num,positions=(role,L,R),
+                     recent=[show(m) or '过' for m in info.card_play_action_seq[-15:]],
+                     last=[show(info.last_move_dict[p]) or '过' for p in (role,L,R)],
+                     played=[show(info.played_cards[p]) for p in (role,L,R)])
     if hand in info.legal_actions:
+        if trace is not None:
+            trace['reason']='finish'
+            trace['legal_moves']=[show(m) or '不出' for m in info.legal_actions]
         return show(hand)
     if info.legal_actions==[[]]:
+        if trace is not None:
+            trace['reason']='no_response'
         return '要不起'
-    finish=safe_finish(hand,info.legal_actions,unseen,bar)
-    if finish:
-        return show(finish)
     values=scores(role,get_obs(info))
     idx = int(np.argmax(values))
-    # When the landlord leads a single with one card left, passing can hand
-    # them the next lead. Cover as high as possible without splitting a bomb.
     moves=info.legal_actions
-    if (reliable and role!='landlord' and info.num_cards_left_dict['landlord']==1
-            and len(info.last_move)==1 and (L if left else R)=='landlord'):
-        singles=[m for m in moves if len(m)==1 and hand.count(m[0])<4
-                 and not (m[0] in (20,30) and 20 in hand and 30 in hand)]
-        if singles:
-            idx=moves.index(max(singles))
-    # Keep a bomb or rocket intact when another move scores almost as well.
-    protected={rank for bomb in bombs if not Counter(bomb)-Counter(hand) for rank in bomb}
-    if protected and protected.intersection(moves[idx]) and moves[idx] not in bombs:
-        for j in np.argsort(-values):
-            if values[idx]-values[j]>.025:
-                break
-            if not protected.intersection(moves[j]):
-                idx=int(j)
-                break
-    if reliable and len(hand)+sum(remaining)<=15 and len(moves)>1:
+    if len(info.last_move)==1 and len(moves[idx])<=1:
+        leader=L if left else R
+        # A near-tied pass can strand a loose single when a farmer is
+        # close to going out. Keep a high control card and intact runs.
+        shed=(not moves[idx] and role=='landlord' and reliable and len(hand)<=10
+              and info.num_cards_left_dict[leader]<=4 and max(hand)>=17)
+        if shed or (moves[idx] and (role=='landlord' or leader=='landlord')):
+            # When the model is nearly tied on a single-card response, keep
+            # the stronger control card and use the smallest adequate single.
+            near=[j for j,move in enumerate(moves)
+                  if len(move)==1 and values[idx]-values[j]<=.015]
+            if shed:
+                runs={c for m in legal(tuple(hand),()) if get_move_type(list(m))['type']==8 for c in m}
+                near=[j for j in near if moves[j][0]<14 and hand.count(moves[j][0])==1
+                      and moves[j][0] not in runs]
+            if near:
+                cheaper=min(near,key=lambda j:moves[j][0])
+                if cheaper!=idx:
+                    if trace is not None:
+                        trace['policy_override']=dict(from_move=show(moves[idx]) or '不出',
+                                                      to_move=show(moves[cheaper]),
+                                                      score_gap=float(values[idx]-values[cheaper]))
+                    idx=cheaper
+    # Keep a high teammate single in control on a near tie. Do not concede
+    # to a short landlord, or give up a one-move remainder.
+    partner_leads=(seat==2 and bool(left)) or (seat==1 and not left and bool(right))
+    if (reliable and partner_leads and len(info.last_move)==1 and info.last_move[0]>=14
+            and info.num_cards_left_dict['landlord']>2 and len(moves[idx])==1
+            and [] in moves and values[idx]-values[moves.index([])]<=.015):
+        rest=remove(tuple(hand),tuple(moves[idx]))
+        if get_move_type(list(rest))['type']==15:
+            if trace is not None:
+                trace['policy_override']=dict(from_move=show(moves[idx]),to_move='不出',
+                                              score_gap=float(values[idx]-values[moves.index([])]))
+            idx=moves.index([])
+    small=reliable and len(hand)+sum(remaining)<=15 and sum(remaining)<=8
+    if plan is not None and reliable and len(moves)>1:
+        pools=late_pools(unseen,bar,remaining,limit=37)
+        if info.three_landlord_cards:
+            pools=tuple(p for p in pools if not known-Counter(p))
+        if pools:
+            plan.append((info,seat,pools,tuple(remaining),idx,values))
+    elif small and len(moves)>1:
         pools=late_pools(unseen,bar,remaining)
         if pools:
-            result=evaluate(hand,moves,seat,left,right,pools,remaining[1])
+            result=evaluate(hand,moves,seat,left,right,pools,remaining[1],known=tuple(info.three_landlord_cards))
             if result:
                 wins,_=result
                 if max(wins)>wins[idx]:
                     idx=max(range(len(moves)),key=lambda j:(wins[j],values[j]))
+                    if trace is not None:
+                        trace['reason']='endgame'
+    if trace is not None:
+        top=list(map(int,np.argsort(-values,kind='stable')[:5]))
+        if idx not in top:
+            top.append(idx)
+        trace['scores']=[(show(moves[j]) or '不出',float(values[j])) for j in top]
+        trace['all_scores']=[(show(m) or '不出',float(v)) for m,v in zip(moves,values)]
+        trace['pools']=len(plan[0][2]) if plan else 0
+        if moves[idx]:
+            groups=finish_groups(remove(tuple(hand),tuple(moves[idx])))
+            if groups:
+                trace['structures']={show(moves[idx]):list(map(show,groups))}
     return show(info.legal_actions[idx]) or '不出'
 
+
+# name, wall-clock budget, candidate count, subsequent actions, deal cap
+LEVELS=(('即时',0,0,0,0),('快速',1.3,3,5,224),('深度',2.6,4,8,320),
+        ('加强',4.5,5,12,432),('精算',5.4,7,16,576))
+
+
+def rollout_state(env,player,actions):
+    """A synchronous observation, consumed before the next move mutates env."""
+    state=env.info_sets[player]
+    state.legal_actions=actions
+    state.last_move=env.get_last_move()
+    state.last_move_dict=env.last_move_dict
+    state.bomb_num=env.bomb_num
+    state.card_play_action_seq=env.card_play_action_seq
+    state.played_cards=env.played_cards
+    state.num_cards_left_dict={p:len(env.info_sets[p].player_hand_cards) for p in ROLES}
+    # Only the combined unseen ranks are observable, never their allocation.
+    state.other_hand_cards=sorted(c for p in ROLES if p!=player
+                                  for c in env.info_sets[p].player_hand_cards)
+    return state
+
+
+def closing_move(hand,moves,pools):
+    """Require the same two-turn finish against every possible joker identity."""
+    possible=Counter()
+    for pool in pools:
+        possible |= Counter(pool)
+    move=safe_finish(hand,moves,possible,None)
+    if move:
+        rest=remove(tuple(hand),tuple(move))
+        if rest in legal(rest,()):
+            return move
+
+
+_worker_cache=None
+
+
+@lru_cache(maxsize=8192)
+def _encoded(ranks):
+    return _cards2array(ranks)
+
+
+def _policy_obs(player,state,sequence):
+    """Same feature order as DouZero, with one history shared by all actions."""
+    played=state.played_cards
+    last=state.last_move_dict
+    fields=[state.player_hand_cards,state.other_hand_cards]
+    if player=='landlord':
+        first,second='landlord_up','landlord_down'
+        fields.extend((state.last_move,played[first],played[second]))
+        size=17
+    else:
+        first='landlord'
+        second='landlord_up' if player=='landlord_down' else 'landlord_down'
+        fields.extend((played[first],played[second],state.last_move,last[first],last[second]))
+        size=20
+    offset=54*len(fields)
+    x=np.zeros((len(state.legal_actions),offset+size+17+15+54),np.float32)
+    x[:,:offset]=np.concatenate([_encoded(bytes(m)) for m in fields])
+    x[:,offset+state.num_cards_left_dict[first]-1]=1
+    x[:,offset+size+state.num_cards_left_dict[second]-1]=1
+    x[:,offset+size+17+state.bomb_num]=1
+    x[:,-54:]=[_encoded(bytes(m)) for m in state.legal_actions]
+    return dict(x_batch=x,sequence=sequence)
+
+
+def _rollout_scores(player,state,leaf=False):
+    # Different deals can present exactly the same observation to this
+    # player. Include action order so indices always refer to the same move.
+    if _worker_cache is None:
+        return scores(player,get_obs(state))
+    sequence=tuple(map(bytes,state.card_play_action_seq[-15:]))
+    fast=not leaf and 2<=len(state.legal_actions)<=8
+    key=(player,fast,bytes(state.player_hand_cards),bytes(state.other_hand_cards),
+         bytes(state.last_move),state.bomb_num,
+         tuple((state.num_cards_left_dict[p],bytes(state.played_cards[p]),
+                bytes(state.last_move_dict[p])) for p in ROLES),
+         sequence,
+         tuple(map(bytes,state.legal_actions)))
+    if key not in _worker_cache:
+        if len(_worker_cache)>=2048:
+            _worker_cache.clear()
+        obs=_policy_obs(player,state,sequence)
+        values=scores(player,obs,small_batch=fast)
+        # A different summation order can affect near ties. Recheck those
+        # with the original kernel, which also scores every rollout leaf.
+        if fast and np.count_nonzero(values>=values.max()-.0001)>1:
+            values=scores(player,obs)
+        _worker_cache[key]=values
+    return _worker_cache[key]
+
+
+def rollout(info,seat,first,right,left,depth,deadline,stop,path=None):
+    """Simulate the next decisions. Each policy sees only its own sampled hand."""
+    env=GameEnv(None)
+    env.acting_player_position=ROLES[seat]
+    for i,hand in enumerate((info.player_hand_cards,right,left)):
+        env.info_sets[ROLES[(seat+i)%3]].player_hand_cards=list(hand)
+    env.played_cards={p:list(m) for p,m in info.played_cards.items()}
+    env.card_play_action_seq=list(info.card_play_action_seq)
+    env.last_move_dict=dict(info.last_move_dict)
+    env.bomb_num=info.bomb_num
+    move=first
+    for step in range(depth+1):
+        if stop.is_set() or perf_counter()>=deadline:
+            raise TimeoutError
+        player=env.acting_player_position
+        same_team=(player=='landlord')==(seat==0)
+        hand=env.info_sets[player].player_hand_cards
+        if step:
+            actions=env.get_legal_card_play_actions()
+            if hand in actions:
+                if path is not None:
+                    path.append(show(hand))
+                return 1. if same_team else -1.
+            if len(actions)==1 and step<depth:
+                move=actions[0]
+            else:
+                state=rollout_state(env,player,actions)
+                # A hidden bomb or joker matters most if it guarantees the
+                # next lead. Prove the finish using only this actor's view.
+                if len(hand)<=8 and (30 in hand or 4 in Counter(hand).values()):
+                    win=closing_move(hand,actions,(state.other_hand_cards,))
+                    if win:
+                        if path is not None:
+                            path.extend([show(win),'过','过',show(remove(tuple(hand),tuple(win)))])
+                        return 1. if same_team else -1.
+                estimates=_rollout_scores(player,state,step==depth)
+                best=int(np.argmax(estimates))
+                if step==depth:
+                    value=float(np.clip(estimates[best],-1,1))
+                    return value if same_team else -value
+                move=state.legal_actions[best]
+        if path is not None:
+            path.append(show(move) or '过')
+        if len(move)==len(hand):
+            return 1. if same_team else -1.
+        if move:
+            env.last_pid=player
+        for rank in move:
+            hand.remove(rank)
+        env.played_cards[player].extend(move)
+        env.last_move_dict[player]=move
+        env.card_play_action_seq.append(move)
+        env.bomb_num+=move in bombs
+        env.get_acting_player_position()
+
+
+def pass_evidence(info,seat):
+    """Recent enemy-led singles/pairs passed by the other two seats."""
+    if any(len(info.played_cards[p])+info.num_cards_left_dict[p]!=(20 if i==0 else 17)
+           for i,p in enumerate(ROLES)):
+        return ()
+    seq=info.card_play_action_seq
+    evidence=[]
+    # The last two entries are right, left. A second pass still faces the lead.
+    for i in range(len(seq)-1,max(-1,len(seq)-16),-1):
+        actor=(i+1)%3
+        if not actor or seq[i] or not i:
+            continue
+        j=i-1 if seq[i-1] else i-2
+        if j<0 or len(seq[j]) not in (1,2):
+            continue
+        if ((seat+actor)%3==0)==((seat+j+1)%3==0):
+            continue
+        rank=seq[j][0]
+        copies=len(seq[j])
+        if rank>=(30 if copies==1 else 17):
+            continue
+        later=Counter(c for move in seq[i+3::3] for c in move)
+        evidence.append((actor-1,rank,copies,later))
+        if len(evidence)==3:
+            break
+    return tuple(evidence)
+
+
+def deal_weight(hands,evidence):
+    # Reconstruct the hand at the pass. Never assume a pass rules out a
+    # response: saving a control, a pair or a bomb can be intentional.
+    replies=0
+    for side,rank,copies,later in evidence:
+        held=Counter(hands[side])+later
+        replies+=sum(r>rank and n==copies for r,n in held.items())
+    return .65**min(3,replies)
+
+
+def sampled_deals(pools,sizes,seat,known,limit,evidence=()):
+    rng=Random(6901)
+    free=[list((Counter(pool)-Counter(known)).elements()) for pool in pools]
+    split=sizes[1]-(len(known) if seat==2 else 0)
+    accepted=0
+    while accepted<limit:
+        ranks=rng.choice(free).copy()
+        rng.shuffle(ranks)
+        right=sorted(ranks[:split]+(list(known) if seat==2 else []))
+        left=sorted(ranks[split:]+(list(known) if seat==1 else []))
+        if evidence and rng.random()>deal_weight((right,left),evidence):
+            continue
+        accepted+=1
+        yield right,left,1
+
+
+def compare_routes(row,stop):
+    """Compare the recorded move and alternatives using only pre-turn evidence."""
+    plan=[]
+    hand,left,right=map(cards,row['cards'])
+    history=[tuple(map(cards,turn)) for turn in row['history']]
+    bar,sizes=row['used_counts']
+    suggest(hand,left,right,row['seat'],history,tuple(bar),tuple(sizes),
+            plan=plan,bottom=cards(row.get('bottom') or ''))
+    if not plan:
+        return []
+    info,seat,pools,sizes,base,values=plan[0]
+    choices=[base]
+    if row['actual']:
+        actual=[] if row['actual']=='不出' else cards(row['actual'])
+        if actual in info.legal_actions and actual!=info.legal_actions[base]:
+            choices.append(info.legal_actions.index(actual))
+    for j in map(int,np.argsort(-values)):
+        if j not in choices and len(choices)<3:
+            choices.append(j)
+    right,left,_=next(sampled_deals(pools,sizes,seat,tuple(info.three_landlord_cards or ()),1,
+                                   pass_evidence(info,seat)))
+    paths=[]
+    deadline=perf_counter()+2.
+    for j in choices:
+        path=[]
+        move=info.legal_actions[j]
+        rollout(info,seat,move,right,left,24,deadline,stop,path)
+        paths.append((show(move) or '不出',path))
+    return paths
+
+
+def short_deals(pools,sizes,seat,known):
+    # Start with pairs, then cover all other rank combinations. A partial
+    # enumeration is never used to rank moves, regardless of traversal order.
+    side=0 if sizes[1]<=sizes[0] else 1
+    rows=list(allocations(pools,sizes[1],seat,known))
+    rows.sort(key=lambda row:len(set(row[side])))
+    return rows
+
+
+def _warm_models():
+    global _worker_cache
+    _worker_cache={}
+    for role in ROLES:
+        weights(role)
+
+
+def start_workers():
+    # Leave CPU capacity for recognition, the game and the desktop.
+    count=min(8,(os.cpu_count() or 1)//2)
+    if count<2:
+        return None
+    pool=None
+    try:
+        pool=ProcessPoolExecutor(count,initializer=_warm_models)
+        for _ in range(count):
+            pool.submit(os.getpid)
+        return pool
+    except (OSError,RuntimeError):
+        if pool:
+            pool.shutdown(wait=False,cancel_futures=True)
+        return None
+
+
+def _trial(info,seat,choices,row,depth,deadline,record,stop=None):
+    right,left,_=row
+    stop=stop or Event()
+    paths=[[] for _ in choices] if record else None
+    outcomes=[rollout(info,seat,info.legal_actions[j],right,left,depth,deadline,stop,
+                      paths[k] if paths else None) for k,j in enumerate(choices)]
+    return outcomes,paths
+
+
+def _ordered_trials(rows,info,seat,choices,depth,deadline,stop,record,pool,boundaries):
+    # Never schedule across a pruning/extension decision. Consume in deal
+    # order, even when a later (easier) deal has already finished.
+    pending=deque()
+    rows=iter(rows)
+    sent=0
+    try:
+        for end in boundaries:
+            while pending or sent<end:
+                if stop.is_set() or perf_counter()>=deadline:
+                    return
+                while sent<end and len(pending)<(16 if pool else 1):
+                    row=next(rows)
+                    args=(info,seat,tuple(choices),row,depth,deadline,record and sent==0)
+                    future=None
+                    if pool:
+                        try:
+                            future=pool.submit(_trial,*args)
+                        except (BrokenExecutor,OSError,RuntimeError):
+                            pool=None
+                    pending.append((args,future))
+                    sent+=1
+                args,future=pending[0]
+                try:
+                    if future:
+                        while not future.done():
+                            if stop.is_set() or perf_counter()>=deadline:
+                                return
+                            wait((future,),timeout=.01)
+                        outcomes,paths=future.result()
+                    else:
+                        outcomes,paths=_trial(*args,stop)
+                except (BrokenExecutor,OSError):
+                    pool=None
+                    outcomes,paths=_trial(*args,stop)
+                pending.popleft()
+                yield args[3],np.asarray(outcomes),paths
+    except TimeoutError:
+        return
+    finally:
+        for _,future in pending:
+            if future:
+                future.cancel()
+
+
+def tactical_choices(moves,seat,sizes,base,values):
+    """Short seats merit a paired trial, never an unconditional override."""
+    left,right=sizes
+    by_size={n:[j for j,m in enumerate(moves) if len(m)==n and m[0]==m[-1]]
+             for n in (1,2)}
+    # The right-hand farmer can finish before the landlord gets a turn.
+    if seat==1 and right<=2 and by_size[right]:
+        yield min(by_size[right],key=lambda j:moves[j][0])
+    threats=set(sizes if not seat else (sizes[seat-1],))
+    if threats.intersection((1,2)):
+        if len(moves[base]) in threats and [] not in moves:
+            safe=[j for j,m in enumerate(moves) if len(m) not in threats]
+            if safe:
+                yield max(safe,key=lambda j:values[j])
+        for n in (1,2):
+            if n in threats and by_size[n] and (len(moves[base])==n or not moves[base]):
+                yield max(by_size[n],key=lambda j:moves[j][0])
+
+
+def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
+    """Only score complete paired trials, using identical deals across choices."""
+    info,seat,pools,sizes,base,values=plan
+    _,budget,width,depth,limit=LEVELS[level]
+    if seconds is not None:
+        budget=min(budget,max(0.,seconds))
+    known=tuple(info.three_landlord_cards or ())
+    if trace is not None:
+        trace.update(budget=budget,known=show(known))
+    moves=info.legal_actions
+    original=show(moves[base]) or '不出'
+    if trace is not None:
+        trace.update(base=original,level=level)
+    if not budget or stop.is_set():
+        return original,'即时'
+    started=perf_counter()
+    deadline=started+budget
+    small=sum(sizes)<=8 and len(info.player_hand_cards)+sum(sizes)<=15
+    if not small and level>=2 and len(info.player_hand_cards)<=10:
+        forced=closing_move(info.player_hand_cards,[moves[base]]+moves,pools)
+        if forced:
+            if trace is not None:
+                trace.update(reason='forced_finish',closing=show(forced))
+            return show(forced),'可控两手收尾'
+    # Reserve most of the clock for policy rollouts if the larger tree times out.
+    extended=(level>=2 and 9<=sum(sizes)<=10
+              and len(info.player_hand_cards)+sum(sizes)<=15)
+    if small or extended:
+        remaining=max(0.,deadline-perf_counter())
+        allowance=remaining if small else min(.85,remaining*.25)
+        result=evaluate(info.player_hand_cards,moves,seat,info.card_play_action_seq[-1],
+                        info.card_play_action_seq[-2],pools,sizes[1],allowance,stop,known)
+        if result and not stop.is_set():
+            wins,_=result
+            if trace is not None:
+                trace.update(reason='endgame',total=result[1],
+                             wins=[(show(m) or '不出',w) for m,w in zip(moves,wins)])
+            j=base if wins[base]==max(wins) else max(range(len(moves)),key=lambda k:(wins[k],values[k]))
+            return show(moves[j]) or '不出','残局已算完'
+        if small or stop.is_set() or perf_counter()>=deadline:
+            if trace is not None:
+                trace['reason']='endgame_incomplete'
+            return original,'沿用快答'
+    # The candidate scan has its own 40 ms cap within the original deadline.
+    scan_start=perf_counter()
+    if not width:
+        return original,'即时'
+    choices=[base]
+    if [] in moves and moves.index([])!=base:
+        choices.append(moves.index([]))
+    for j in np.argsort(-values):
+        if len(choices)>=width:
+            break
+        if j not in choices:
+            choices.append(int(j))
+    # Include up to two overlooked finishes. They face the same sampled
+    # deals and the same evidence threshold as every other challenger.
+    short_hand=level>=2 and len(info.player_hand_cards)<=8
+    if level>=2:
+        extra=0
+        hand=tuple(info.player_hand_cards)
+        for j in map(int,np.argsort(-values,kind='stable')[:32]):
+            if stop.is_set() or perf_counter()>=min(deadline,scan_start+.04):
+                break
+            if not moves[j]:
+                continue
+            groups=finish_groups(remove(hand,tuple(moves[j])))
+            if not groups:
+                continue
+            if j not in choices:
+                if extra>=2:
+                    continue
+                choices.append(j)
+                extra+=1
+            if trace is not None:
+                trace.setdefault('structures',{})[show(moves[j])]=list(map(show,groups))
+    # Compare cashing a run now with shedding a spare single first.
+    preserve=None
+    if (level>=3 and not info.last_move and len(info.player_hand_cards)<=9
+            and get_move_type(moves[base])['type'] in (8,9,10)):
+        spare=remove(tuple(info.player_hand_cards),tuple(moves[base]))
+        preserve=next((int(j) for j in np.argsort(-values)
+                       if len(moves[j])==1 and moves[j][0] in spare),None)
+        if preserve is not None and preserve not in choices:
+            choices.append(preserve)
+    if level>=2 and min(sizes)<=2:
+        for j in tactical_choices(moves,seat,sizes,base,values):
+            if j not in choices:
+                choices.append(j)
+                if trace is not None:
+                    trace['tactical']=show(moves[j])
+                break
+    if short_hand:
+        # Compare every legal first move, including pass, on the same deals.
+        choices=[base]+[j for j in range(len(moves)) if j!=base]
+    elif level>=2 and not info.last_move:
+        # Before splitting a pair or a run, also test playing it intact.
+        single=moves[base][0] if len(moves[base])==1 else None
+        kinds={get_move_type(moves[j])['type'] for j in choices}
+        for j in map(int,np.argsort(-values,kind='stable')):
+            kind=get_move_type(moves[j])['type']
+            intact=kind==2 and moves[j][0]==single
+            if j not in choices and (intact or (kind in (2,8,9) and kind not in kinds)):
+                choices.append(j)
+                kinds.add(kind)
+    # For small unknown pools, merge equal-rank deals and retain their
+    # physical multiplicities. Simulate every candidate until someone wins.
+    terminal=False
+    if level==4 and sum(sizes)<=11 and len(moves)<=10 and len(pools)==1:
+        splits=short_deals(pools,sizes,seat,known)
+        if len(splits)*len(moves)<=320:
+            terminal=True
+            choices=[base]+[i for i in range(len(moves)) if i!=base]
+            depth=3*(len(info.player_hand_cards)+sum(sizes))
+    full=terminal or min(sizes)<=2
+    finish_sample=short_hand and not full
+    if finish_sample:
+        # At most two passes between plays. Score only actual simulated wins.
+        depth=3*(len(info.player_hand_cards)+sum(sizes))
+    if trace is not None:
+        trace.update(candidates=[show(moves[j]) or '不出' for j in choices],depth=depth,
+                     finish_sample=finish_sample)
+    if full:
+        rows=splits if terminal else short_deals(pools,sizes,seat,known)
+        possible=sum(weight for _,_,weight in rows)
+    else:
+        evidence=pass_evidence(info,seat) if level>=2 else ()
+        if trace is not None:
+            trace['pass_count']=len(evidence)
+        rows=sampled_deals(pools,sizes,seat,known,2*limit if level>=3 else limit,evidence)
+    totals=np.zeros(len(choices))
+    squared=np.zeros(len(choices))
+    trials=covered=pairs=0
+    labels=[show(moves[j]) or '不出' for j in choices]
+    # Newly scheduled trials can include a late challenger. Keep the local
+    # totals independent of how many earlier trials were already in flight.
+    scheduled=choices.copy()
+    candidate=None
+    paired=[]
+    checkpoint=.25
+    risks=Counter()
+    boundaries=[len(rows)] if full else [limit]
+    prune=(not full and not short_hand and level>=3 and len(choices)>3
+           and len(info.player_hand_cards)<=9 and limit>12)
+    if not full and level>=3:
+        if prune:
+            boundaries.insert(0,12)
+        boundaries.append(2*limit)
+    for (right,left,weight),outcomes,paths in _ordered_trials(
+            rows,info,seat,scheduled,depth,deadline,stop,trace is not None,pool,boundaries):
+        trials+=1
+        covered+=weight
+        if len(outcomes)>len(choices):
+            paired.append(outcomes[-1]-outcomes[:-1])
+            outcomes=outcomes[:-1]
+        if trace is not None:
+            opponents=(right,left) if seat==0 else (left,) if seat==1 else (right,)
+            for opponent in opponents:
+                if 30 in opponent:
+                    risks['big_joker']+=weight
+                if 20 in opponent and 30 in opponent:
+                    risks['rocket']+=weight
+            if any(4 in Counter(h).values() for h in opponents):
+                risks['bomb']+=weight
+            if any(len(h)==2 and h[0]==h[1] for h in opponents):
+                risks['last_pair']+=weight
+        if any(len(h)==2 and h[0]==h[1] for h in (left,right)):
+            pairs+=weight
+        totals+=weight*outcomes
+        squared+=(outcomes-outcomes[0])**2
+        # Keep the baseline and two challengers on identical deals. Never
+        # prune exhaustive searches or compare candidates with unequal counts.
+        if prune and trials==12:
+            ranking=sorted(range(1,len(choices)),key=lambda k:totals[k]+4*values[choices[k]],reverse=True)
+            keep=[0,*ranking[:2]]
+            if preserve is not None and choices.index(preserve) not in keep:
+                keep[-1]=choices.index(preserve)
+            if trace is not None:
+                trace['focus']=[labels[k] for k in keep]
+            choices[:]=[choices[k] for k in keep]
+            scheduled[:]=choices
+            labels=[labels[k] for k in keep]
+            totals,squared=totals[keep],squared[keep]
+        if cloud is not None and (not prune or trials>=12) and cloud.done():
+            try:
+                move,status=cloud.result()
+            except Exception:
+                # A failed remote task must never discard completed local trials.
+                move,status=None,'请求失败'
+            cloud=None
+            if trace is not None:
+                trace.update(cloud_status=status,cloud_move=move)
+            if move and move not in labels and not full:
+                candidate=next((i for i,m in enumerate(moves) if (show(m) or '不出')==move),None)
+                if candidate is not None:
+                    scheduled.append(candidate)
+        if trace is not None:
+            if paths:
+                trace['routes']=list(zip(labels,paths))
+            elapsed=perf_counter()-started
+            # Keep every completed group for cancellation. Only publish at
+            # checkpoints. Pair-first enumeration is biased until complete.
+            sample=[]
+            if not full:
+                interim=totals/covered if finish_sample else (totals+4*values[choices])/(covered+4)
+                sample=list(zip(labels,map(float,interim)))
+            trace['latest']=dict(trials=trials,means=sample,elapsed_ms=round(1000*elapsed),
+                                 covered=covered,possible=possible if full else None)
+            if trials==1 or elapsed>=checkpoint:
+                trace['partial']=trace['latest']
+                if elapsed>=checkpoint:
+                    checkpoint=.5 if elapsed<.5 else 1. if elapsed<1 else int(elapsed)+1.
+        if not full and trials==limit and level>=3:
+            # Spend spare time only on a meaningful challenge to the model.
+            scores_now=totals/covered if finish_sample else (totals+4*values[choices])/(covered+4)
+            if max(scores_now)-scores_now[0]<=.05:
+                break
+            if trace is not None:
+                trace['extended']=True
+    if trace is not None:
+        trace.update(trials=trials,depth=depth,mode='enumerate' if full else 'sample')
+        if covered and (not full or covered==possible):
+            trace['risks']={k:round(v/covered,4) for k,v in risks.items()}
+        if full:
+            trace.update(covered=covered,possible=possible,pairs=pairs)
+    if stop.is_set() or not covered or (full and covered!=possible):
+        if trace is not None:
+            trace['reason']='incomplete'
+        return original,'未算完 · 用初评'
+    # Compare each candidate with the original on the SAME deals. The
+    # standard error applies only to sampling, not exhaustive allocation.
+    if finish_sample:
+        means=totals/covered
+    elif terminal:
+        # Outcomes are ±1 for every physical split, not predicted probabilities.
+        means=totals/covered
+        if trace is not None:
+            trace.update(terminal=True,total=covered,wins=list(zip(labels,((totals+covered)/2).astype(int).tolist())))
+    else:
+        means=(totals+4*values[choices])/(covered+4)
+    best=int(np.argmax(means))
+    gain=float(means[best]-means[0])
+    margin=0.
+    if not full and trials>1:
+        delta=totals[best]-totals[0]
+        variance=max(0.,(squared[best]-delta*delta/trials)/(trials-1))
+        margin=2.6*(variance/trials)**.5
+    # For a sufficiently large sample of final outcomes require both a
+    # meaningful advantage and statistical separation, without adding them.
+    threshold=max(.05,margin) if finish_sample and trials>=64 else .05+margin
+    if not full and trials<24:
+        reason='few_samples'
+    elif gain<=.05:
+        reason='small_gain'
+    elif gain<=threshold:
+        reason='uncertain'
+    else:
+        reason='improved'
+    if trace is not None:
+        trace.update(reason=reason,gain=gain,margin=float(margin),
+                     means=[(show(moves[j]) or '不出',float(v)) for j,v in zip(choices,means)])
+    pick=choices[best] if reason=='improved' else base
+    if candidate is not None and trace is not None:
+        trace['cloud_trials']=len(paired)
+    if candidate is not None and len(paired)>=32 and not stop.is_set():
+        # Require an advantage over both the selected move and the strongest
+        # local alternative on the identical suffix, never raw model votes.
+        delta=np.asarray(paired)[:,[choices.index(pick),best]]
+        gains=delta.mean(axis=0)
+        margins=2.6*delta.std(axis=0,ddof=1)/len(paired)**.5
+        if trace is not None:
+            trace.update(cloud_gain=float(gains[0]),cloud_margin=float(margins[0]))
+        if np.all(gains>.05+margins):
+            pick=candidate
+            if trace is not None:
+                trace.update(reason='cloud_verified',local_reason=reason)
+    note=f'遍历 {covered} 种' if full else f'推演 {trials} 组'
+    return show(moves[pick]) or '不出',note

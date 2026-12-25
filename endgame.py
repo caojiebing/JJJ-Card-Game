@@ -17,6 +17,23 @@ def deals(pool, right_size):
         yield right,left,weight
 
 
+def allocations(pools,right_size,seat,known):
+    """Place confirmed bottom cards first, then count physical splits of the rest."""
+    for pool in pools:
+        if Counter(known)-Counter(pool):
+            continue
+        free=tuple((Counter(pool)-Counter(known)).elements())
+        split=right_size-(len(known) if seat==2 else 0)
+        if not 0<=split<=len(free):
+            continue
+        for right,left,weight in deals(free,split):
+            if seat==2:
+                right=tuple(sorted(right+known))
+            elif seat==1:
+                left=tuple(sorted(left+known))
+            yield right,left,weight
+
+
 @lru_cache(maxsize=4096)
 def legal(hand, target):
     # Only the rank list and the active move affect DouZero's legal actions.
@@ -36,7 +53,7 @@ def remove(hand, move):
     return tuple(rest)
 
 
-def evaluate(hand, moves, seat, left, right, pools, right_size, seconds=.20):
+def evaluate(hand, moves, seat, left, right, pools, right_size, seconds=.20, stop=None, known=()):
     """Return weighted wins for every first move, or None on an incomplete search.
 
     For each allocation, all subsequent players see that allocation. These
@@ -60,7 +77,7 @@ def evaluate(hand, moves, seat, left, right, pools, right_size, seconds=.20):
 
     @lru_cache(maxsize=24000)
     def landlord_wins(hands, player, lead, owner):
-        if perf_counter()>=deadline:
+        if perf_counter()>=deadline or (stop and stop.is_set()):
             raise TimeoutError
         options=legal(hands[player],lead)
         want=player==landlord
@@ -74,13 +91,14 @@ def evaluate(hand, moves, seat, left, right, pools, right_size, seconds=.20):
     wins=[0]*len(moves)
     total=0
     try:
-        for pool in pools:
-            for r,l,weight in deals(pool,right_size):
-                hands=(tuple(hand),r,l)
-                total+=weight
-                for j,move in enumerate(moves):
-                    if after(hands,0,target,owner,tuple(move))==(seat==0):
-                        wins[j]+=weight
+        for r,l,weight in allocations(pools,right_size,seat,known):
+            if perf_counter()>=deadline or (stop and stop.is_set()):
+                return None
+            hands=(tuple(hand),r,l)
+            total+=weight
+            for j,move in enumerate(moves):
+                if after(hands,0,target,owner,tuple(move))==(seat==0):
+                    wins[j]+=weight
         return (wins,total) if total else None
     except TimeoutError:
         return None
