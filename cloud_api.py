@@ -2,6 +2,8 @@
 import http.client
 import json
 import re
+import socket
+import ssl
 from contextlib import closing
 from time import perf_counter
 
@@ -20,10 +22,9 @@ def endpoint(provider,workspace):
     return host,'/compatible-mode/v1/chat/completions','qwen3.5-flash'
 
 
-def ask(provider,workspace,key,data,timeout=8):
+def _completion(provider,workspace,key,messages,timeout):
     host,path,model=endpoint(provider,workspace)
-    payload=dict(model=model,messages=[dict(role='system',content=PROMPT),
-                 dict(role='user',content=json.dumps(data,ensure_ascii=False))],
+    payload=dict(model=model,messages=messages,
                  temperature=0,max_tokens=64,response_format={'type':'json_object'})
     if provider=='bailian':
         payload['enable_thinking']=False
@@ -33,16 +34,62 @@ def ask(provider,workspace,key,data,timeout=8):
                      {'Content-Type':'application/json','Authorization':'Bearer '+key})
         response=conn.getresponse()
         if response.status!=200:
-            raise ConnectionError(response.status,'HTTP')
+            error=ConnectionError(response.status,'HTTP')
+            if response.status in (403,429):
+                try:
+                    detail=json.loads(response.read(8192))
+                    error.code=detail.get('error',detail).get('code')
+                except (ValueError,AttributeError):
+                    pass
+            raise error
         body=json.loads(response.read(65536))
     choice=json.loads(body['choices'][0]['message']['content'])
+    name=re.sub('[^a-zA-Z0-9_./:-]','',str(body.get('model',model)))[:90]
+    return choice,name,perf_counter()-start
+
+
+def ask(provider,workspace,key,data,timeout=8):
+    messages=[dict(role='system',content=PROMPT),
+              dict(role='user',content=json.dumps(data,ensure_ascii=False))]
+    choice,name,elapsed=_completion(provider,workspace,key,messages,timeout)
     idx=choice.get('id')
     if type(idx) is not int or idx not in data['合法动作']:
         raise ValueError('动作无效')
-    name=re.sub('[^a-zA-Z0-9_./:-]','',str(body.get('model',model)))[:90]
-    return data['合法动作'][idx],name,perf_counter()-start
+    return data['合法动作'][idx],name,elapsed
 
 
+def probe(config):
+    """Verify the configured chat model without sending any game data."""
+    messages=[dict(role='user',content='仅返回 JSON 对象 {"id":1}')]
+    try:
+        reply,_,elapsed=_completion(*config,messages,timeout=8)
+        if type(reply.get('id')) is not int or reply['id']!=1:
+            raise ValueError
+        return True,f'模型可用 · {elapsed:.2f} 秒'
+    except TimeoutError:
+        return False,'请求超时，请检查网络或稍后重试'
+    except socket.gaierror:
+        return False,'域名解析失败，请检查网络和空间 ID'
+    except ssl.SSLError:
+        return False,'TLS 连接失败，请检查证书和系统时间'
+    except ConnectionError as exc:
+        if exc.strerror!='HTTP':
+            return False,'连接失败，请检查网络'
+        status=exc.errno
+        reason={400:'请核对模型和请求参数',401:'请核对 API Key 和地域',
+                402:'余额不足，请检查账户',403:'请检查模型权限和业务空间',
+                404:'请核对模型和空间 ID',429:'请求受限，请检查限流和额度'
+                }.get(status,'服务异常，请稍后重试' if status>=500 else '请求被拒绝')
+        code=str(getattr(exc,'code','')).lower()
+        if 'arrearage' in code or 'insufficient_balance' in code:
+            reason='账户欠费或余额不足'
+        elif 'quotaexhausted' in code or 'insufficient_quota' in code:
+            reason='可用额度已耗尽'
+        return False,f'HTTP {status} · {reason}'
+    except (OSError,http.client.HTTPException):
+        return False,'网络连接异常，请稍后重试'
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError):
+        return False,'服务已响应，模型返回格式不符'
 
 
 def live_choice(config,data,stop,timeout):

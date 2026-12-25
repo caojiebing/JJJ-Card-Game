@@ -375,7 +375,7 @@ def cloud_summary(data):
 class Window:
     def __init__(self,root):
         self.root=root
-        root.title('出牌助手 V8.8')
+        root.title('出牌助手 V8.9')
         root.attributes('-topmost',True)
         root.resizable(False,False)
         theme.configure(root)
@@ -393,7 +393,7 @@ class Window:
         self.pool=ThreadPoolExecutor(1)
         self.row_cache=jj_recognition.RowCache()
         self.analysis=ThreadPoolExecutor(1)
-        self.cloud_pool=ThreadPoolExecutor(1)
+        self.cloud_pool=ThreadPoolExecutor(2)
         self.cloud_config=self.cloud_job=self.cloud_turn=None
         self.workers=None
         self.replay_pool=ThreadPoolExecutor(1)
@@ -896,17 +896,79 @@ class Window:
         fields=tk.Frame(parent,bg=BG)
         fields.pack(fill='x',pady=3)
         tk.Label(fields,text='API Key',bg=BG,fg=INK).pack(side='left')
-        self.cloud_key=ttk.Entry(fields,width=10,show='•',exportselection=False)
+        self.key_input=tk.StringVar()
+        self.space_input=tk.StringVar()
+        self.cloud_key=ttk.Entry(fields,width=10,show='•',exportselection=False,textvariable=self.key_input)
         self.cloud_key.pack(side='left',fill='x',expand=True,padx=6)
         tk.Label(fields,text='空间 ID（选填）',bg=BG,fg=INK).pack(side='left')
-        self.cloud_space=ttk.Entry(fields,width=11)
+        self.cloud_space=ttk.Entry(fields,width=11,textvariable=self.space_input)
         self.cloud_space.pack(side='right')
         self.cloud_provider.bind('<<ComboboxSelected>>',self.cloud_provider_changed)
+        test=tk.Frame(parent,bg=BG)
+        test.pack(fill='x')
+        self.test_button=self.button(test,'测试连接',self.test_connection)
+        self.test_note=tk.Label(test,bg=BG,anchor='w',font=(FONT,9),width=1)
+        self.test_note.pack(side='left',fill='x',expand=True)
+        self.test_job=None
+        self.probe_revision=0
+        self.reset_probe()
+        for var in (self.key_input,self.space_input):
+            var.trace_add('write',self.reset_probe)
+
+    def reset_probe(self,*args):
+        self.probe_revision+=1
+        if not self.cloud_config:
+            self.cloud_status.set('仅本地 · DouZero WP')
+        self.test_note.configure(text='测试将调用模型一次，可能计费',fg=MUTED)
+
+    def test_connection(self):
+        if self.test_job is not None:
+            return
+        config=self.cloud_config or self.entered_config()
+        if not config:
+            self.test_note.configure(text=self.cloud_status.get(),fg=WARN)
+            return
+        revision=self.probe_revision
+        self.test_button.configure(state='disabled')
+        self.test_note.configure(text='正在验证模型…',fg=MUTED)
+        self.test_job=self.cloud_pool.submit(cloud_api.probe,config)
+        def poll():
+            if not self.test_job.done():
+                self.root.after(80,poll)
+                return
+            job,self.test_job=self.test_job,None
+            self.test_button.configure(state='normal')
+            if revision!=self.probe_revision:
+                return
+            try:
+                ok,message=job.result()
+            except Exception:
+                ok,message=False,'测试失败，请稍后重试'
+            self.test_note.configure(text=message,fg=theme.PASS if ok else WARN)
+        self.root.after(80,poll)
 
     def cloud_provider_changed(self,event=None):
+        self.reset_probe()
         self.cloud_key.delete(0,'end')
         self.cloud_space.configure(state='normal' if self.cloud_provider.current()==0 else 'disabled')
         self.cloud_status.set('仅本地')
+
+    def entered_config(self):
+        key=self.cloud_key.get().strip()
+        provider=('bailian','free')[self.cloud_provider.current()]
+        workspace=self.cloud_space.get().strip() if provider=='bailian' else ''
+        if not key or not key.isascii() or not key.isprintable() or ' ' in key:
+            self.cloud_status.set('请核对 Key')
+            return
+        if workspace and (workspace.lower().startswith('sk-') or workspace==key):
+            self.cloud_status.set('空间 ID 无效')
+            return
+        try:
+            cloud_api.endpoint(provider,workspace)
+        except ValueError:
+            self.cloud_status.set('空间 ID 无效')
+            return
+        return provider,workspace,key
 
     def toggle_cloud(self):
         if self.cloud_config:
@@ -918,26 +980,16 @@ class Window:
             self.cloud_button.configure(text='启用')
             self.root.title(self.root.title().removesuffix(' · 云端复核'))
             return
-        key=self.cloud_key.get().strip()
-        provider=('bailian','free')[self.cloud_provider.current()]
-        workspace=self.cloud_space.get().strip() if provider=='bailian' else ''
-        if not key or not key.isascii() or not key.isprintable() or ' ' in key:
-            self.cloud_status.set('请核对 Key')
+        config=self.entered_config()
+        if not config:
             return
-        if workspace and (workspace.startswith('sk-') or workspace==key):
-            self.cloud_status.set('空间 ID 无效')
-            return
-        try:
-            cloud_api.endpoint(provider,workspace)
-        except ValueError:
-            self.cloud_status.set('空间 ID 无效')
-            return
+        provider=config[0]
         service='百炼北京 Qwen3.5-Flash' if provider=='bailian' else 'OpenRouter 免费路由及其模型提供方'
         if not messagebox.askyesno('启用云端复核',
                 f'深度及以上档位会向{service}发送手牌、底牌、出牌记录、座位、余牌张数和合法动作。'
                 '不发送截图。百炼可能按量收费。密钥仅本次运行有效。',parent=self.root):
             return
-        self.cloud_config=(provider,workspace,key)
+        self.cloud_config=config
         self.cloud_key.delete(0,'end')
         for widget in (self.cloud_provider,self.cloud_space,self.cloud_key):
             widget.configure(state='disabled')
@@ -1039,7 +1091,7 @@ class Window:
 
     def collection_changed(self):
         self.collector.previous=None
-        self.root.title('出牌助手 V8.8'+(' · 本地采集中' if self.collect.get() else '')+
+        self.root.title('出牌助手 V8.9'+(' · 本地采集中' if self.collect.get() else '')+
                         (' · 云端复核' if self.cloud_config else ''))
 
     def switch_model(self,event=None):

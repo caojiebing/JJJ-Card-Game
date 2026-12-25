@@ -136,7 +136,7 @@ class DecisionLog:
             self.last_stats=dict(self.stats)
             self.stats.clear()
             self.write('deal_end',reason=reason,turns=self.turn,review=self.review,stats=self.last_stats,
-                       outcome=outcome,version='8.8')
+                       outcome=outcome,version='8.9')
             self.review=[]
             self.deal+=1
             self.turn=0
