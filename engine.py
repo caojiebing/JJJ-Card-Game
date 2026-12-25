@@ -282,6 +282,9 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
                 runs={c for m in legal(tuple(hand),()) if get_move_type(list(m))['type']==8 for c in m}
                 near=[j for j in near if moves[j][0]<14 and hand.count(moves[j][0])==1
                       and moves[j][0] not in runs]
+            elif moves[idx]:
+                # Saving one rank is not worth breaking a larger group.
+                near=[j for j in near if hand.count(moves[j][0])<=hand.count(moves[idx][0])]
             if near:
                 cheaper=min(near,key=lambda j:moves[j][0])
                 if cheaper!=idx:
@@ -786,7 +789,9 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
             choices=[base]+[i for i in range(len(moves)) if i!=base]
             depth=3*(len(info.player_hand_cards)+sum(sizes))
     full=terminal or min(sizes)<=2
-    finish_sample=short_hand and not full
+    # A fixed horizon can prefer spending a bomb to regain the lead even
+    # when the same deals lose more often after play continues.
+    finish_sample=(short_hand or level==4) and not full
     if finish_sample:
         # At most two passes between plays. Score only actual simulated wins.
         depth=3*(len(info.player_hand_cards)+sum(sizes))
@@ -883,6 +888,18 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
                 trace['partial']=trace['latest']
                 if elapsed>=checkpoint:
                     checkpoint=.5 if elapsed<.5 else 1. if elapsed<1 else int(elapsed)+1.
+        # Live players often act before the entire budget expires. Only
+        # stop early on a clear paired advantage at fixed checkpoints.
+        if (not full and level>=3 and trials in (48,96,192) and trace is not None
+                and trace.get('clock_seconds') is not None and cloud is None and candidate is None
+                and not stop.is_set()):
+            estimates=totals/covered if finish_sample else (totals+4*values[choices])/(covered+4)
+            leader=int(np.argmax(estimates))
+            delta=totals[leader]-totals[0]
+            variance=max(0.,(squared[leader]-delta*delta/trials)/(trials-1))
+            if estimates[leader]-estimates[0]>.08+3.5*(variance/trials)**.5:
+                trace['early_decision']=True
+                break
         if not full and trials==limit and level>=3:
             # Spend spare time only on a meaningful challenge to the model.
             scores_now=totals/covered if finish_sample else (totals+4*values[choices])/(covered+4)

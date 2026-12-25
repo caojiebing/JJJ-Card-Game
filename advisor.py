@@ -1,3 +1,9 @@
+import os
+
+# Workers already run in parallel. Set this before freeze_support and any
+# NumPy import so the packaged child processes don't each use every core.
+os.environ['OPENBLAS_NUM_THREADS']='1'
+
 if __name__=='__main__':
     from multiprocessing import freeze_support
     freeze_support()
@@ -375,7 +381,7 @@ def cloud_summary(data):
 class Window:
     def __init__(self,root):
         self.root=root
-        root.title('出牌助手 V8.9')
+        root.title('出牌助手 V9.0')
         root.attributes('-topmost',True)
         root.resizable(False,False)
         theme.configure(root)
@@ -1091,7 +1097,7 @@ class Window:
 
     def collection_changed(self):
         self.collector.previous=None
-        self.root.title('出牌助手 V8.9'+(' · 本地采集中' if self.collect.get() else '')+
+        self.root.title('出牌助手 V9.0'+(' · 本地采集中' if self.collect.get() else '')+
                         (' · 云端复核' if self.cloud_config else ''))
 
     def switch_model(self,event=None):
@@ -1814,5 +1820,18 @@ def main():
 
 
 if __name__=='__main__':
+    import sys
+    if sys.argv[1:]==['--check-search']:
+        plans=[]
+        suggest(cards('2AAQQJJ843'),[12],[10],0,
+                bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2),remaining=(10,10),plan=plans)
+        workers=start_workers()
+        try:
+            report={}
+            deepen(plans[0],4,Event(),report,3.,pool=workers)
+            sys.exit(0 if workers and report.get('trials',0)>=24 else 1)
+        finally:
+            if workers:
+                workers.shutdown(cancel_futures=True)
     main()
 
