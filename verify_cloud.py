@@ -9,7 +9,7 @@ def verify():
     assert [(d['左剩'],d['右剩']) for _,d,_,_ in cases]==[(17,16),(4,14),(6,5),(17,14),(12,12)]
     plan,data,moves,quick=cases[0]
     assert quick=='Q' and '5 5' in moves
-    with patch('compare_cloud.http.client.HTTPSConnection') as connect:
+    with patch('cloud_api.getproxies',return_value={}),patch('compare_cloud.http.client.HTTPSConnection') as connect:
         with patch('builtins.input',side_effect=['1','NO']):
             c.main()
         connect.assert_not_called()

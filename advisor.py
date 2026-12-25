@@ -1833,5 +1833,9 @@ if __name__=='__main__':
         finally:
             if workers:
                 workers.shutdown(cancel_futures=True)
+    if sys.argv[1:]==['--check-bailian']:
+        # A dummy token must reach the authentication service without a paid call.
+        _,note=cloud_api.probe(('bailian','','invalid'))
+        sys.exit(0 if note.startswith('HTTP 401 ') else 1)
     main()
 

@@ -15,7 +15,7 @@ import cloud_api
 
 def transport():
     config=('bailian','ws-test','mock-secret')
-    with patch('cloud_api.http.client.HTTPSConnection') as connect:
+    with patch('cloud_api.getproxies',return_value={}),patch('cloud_api.http.client.HTTPSConnection') as connect:
         conn=connect.return_value
         response=conn.getresponse.return_value
         response.status=200
@@ -41,6 +41,20 @@ def transport():
         for error,hint in [(socket.gaierror(),'解析'),(ssl.SSLError(),'TLS'),(TimeoutError(),'超时')]:
             conn.request.side_effect=error
             assert hint in cloud_api.probe(config)[1]
+        conn.request.side_effect=OSError(10013,'mock-secret')
+        assert '10013' in cloud_api.probe(config)[1]
+    with patch('cloud_api.getproxies',return_value={'https':'http://127.0.0.1:7897'}),patch(
+            'cloud_api.proxy_bypass',return_value=False),patch('cloud_api.http.client.HTTPSConnection') as connect:
+        conn=connect.return_value
+        conn.getresponse.return_value.status=401
+        assert '401' in cloud_api.probe(('bailian','','invalid'))[1]
+        conn.set_tunnel.assert_called_once_with('dashscope.aliyuncs.com',443)
+        assert conn.request.call_args.args[1]=='/compatible-mode/v1/chat/completions'
+        conn.connect.side_effect=ConnectionRefusedError()
+        conn.request.reset_mock()
+        assert '401' in cloud_api.probe(('bailian','','invalid'))[1]
+        assert connect.call_args.args[0]=='dashscope.aliyuncs.com'
+        conn.request.assert_called_once()
 
 
 def window():

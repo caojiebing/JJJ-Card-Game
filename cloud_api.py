@@ -6,6 +6,8 @@ import socket
 import ssl
 from contextlib import closing
 from time import perf_counter
+from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 PROMPT=('你是三人经典斗地主选手。目标是己方先出完，任一农民走完即农民赢。'
         '出牌顺序为我、右家、左家循环。历史每行依次为右、左、我，空串表示过或未出。'
@@ -22,6 +24,31 @@ def endpoint(provider,workspace):
     return host,'/compatible-mode/v1/chat/completions','qwen3.5-flash'
 
 
+def _connect(host,timeout):
+    # Try the local system proxy before sending any credentials or payload.
+    start=perf_counter()
+    try:
+        proxy=urlsplit(getproxies().get('https',''))
+        if (proxy.scheme=='http' and proxy.hostname in ('localhost','127.0.0.1','::1')
+                and not proxy.username and not proxy_bypass(host)):
+            conn=http.client.HTTPSConnection(proxy.hostname,proxy.port or 80,
+                                             timeout=min(timeout/2,3))
+            try:
+                conn.set_tunnel(host,443)
+                conn.connect()
+                conn.sock.settimeout(max(.05,timeout-(perf_counter()-start)))
+                return conn
+            except (OSError,http.client.HTTPException):
+                conn.close()
+                raise
+    except ssl.SSLError:
+        raise
+    except (ValueError,OSError,http.client.HTTPException):
+        # A stopped local proxy should not break direct access.
+        pass
+    return http.client.HTTPSConnection(host,timeout=max(.05,timeout-(perf_counter()-start)))
+
+
 def _completion(provider,workspace,key,messages,timeout):
     host,path,model=endpoint(provider,workspace)
     payload=dict(model=model,messages=messages,
@@ -29,7 +56,7 @@ def _completion(provider,workspace,key,messages,timeout):
     if provider=='bailian':
         payload['enable_thinking']=False
     start=perf_counter()
-    with closing(http.client.HTTPSConnection(host,timeout=timeout)) as conn:
+    with closing(_connect(host,timeout)) as conn:
         conn.request('POST',path,json.dumps(payload,ensure_ascii=False).encode(),
                      {'Content-Type':'application/json','Authorization':'Bearer '+key})
         response=conn.getresponse()
@@ -74,7 +101,7 @@ def probe(config):
         return False,'TLS 连接失败，请检查证书和系统时间'
     except ConnectionError as exc:
         if exc.strerror!='HTTP':
-            return False,'连接失败，请检查网络'
+            return False,f'连接中断 {getattr(exc,"winerror",None) or exc.errno or ""}，请检查代理'
         status=exc.errno
         reason={400:'请核对模型和请求参数',401:'请核对 API Key 和地域',
                 402:'余额不足，请检查账户',403:'请检查模型权限和业务空间',
@@ -86,8 +113,13 @@ def probe(config):
         elif 'quotaexhausted' in code or 'insufficient_quota' in code:
             reason='可用额度已耗尽'
         return False,f'HTTP {status} · {reason}'
-    except (OSError,http.client.HTTPException):
-        return False,'网络连接异常，请稍后重试'
+    except OSError as exc:
+        code=getattr(exc,'winerror',None) or exc.errno
+        if code in (10013,5,13):
+            return False,f'联网被拒绝 {code}，请检查防火墙'
+        return False,f'网络错误 {code or type(exc).__name__}，请检查代理'
+    except http.client.HTTPException as exc:
+        return False,f'HTTP 响应异常 · {type(exc).__name__}'
     except (ValueError,TypeError,KeyError,IndexError,AttributeError):
         return False,'服务已响应，模型返回格式不符'
 

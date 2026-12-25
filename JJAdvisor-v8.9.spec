@@ -1,11 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
+import ssl
+from pathlib import Path
 
+# Some Python distributions load a rejection list beside ssl.py on every TLS connection.
+rejected_cas = Path(ssl.__file__).with_name('codex-rejected-cas.pem')
+tls_data = [(str(rejected_cas), '.')] if rejected_cas.is_file() else []
 
 a = Analysis(
     ['advisor.py'],
     pathex=['upstream'],
     binaries=[],
-    datas=[('data', 'data'), ('upstream/LICENSE', '.')],
+    datas=[('data', 'data'), ('upstream/LICENSE', '.')] + tls_data,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
