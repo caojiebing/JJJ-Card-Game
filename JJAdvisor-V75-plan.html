@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>出牌助手 · V7.5 交互方案</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#142b43;font:16px/1.7 "Microsoft YaHei UI",sans-serif;--blue:#125cb5;--muted:#52677b;--line:#dbe4ee}
+main{max-width:1190px;margin:auto;padding:4vw 3vw}header,article{border-bottom:1px solid var(--line);padding-bottom:20px;margin-bottom:24px}
+h1,h2,h3,p{margin:0 0 10px}h1{font-size:clamp(24px,3vw,36px)}h2{font-size:21px}h3{font-size:17px}small,header p,.note{color:var(--muted)}b,summary,strong{color:var(--blue)}small{font-size:14px}
+.split{display:grid;grid-template-columns:minmax(460px,1.1fr) 1fr;gap:4vw;align-items:start}
+fieldset{padding:0;border:0;margin:0 0 15px;display:flex;flex-wrap:wrap;gap:6px}label{cursor:pointer;padding:5px 10px;border-radius:6px}label:has(:checked){background:#dceaff;color:#08468d}input{accent-color:var(--blue)}
+.window{background:white;border:1px solid #c8d5e2;border-radius:10px;overflow:hidden;box-shadow:0 8px 25px #16395c0c}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 16px}
+.hero{text-align:center;background:#ebf4ff;padding:16px 6px;min-height:126px}.hero strong{font-size:32px;display:block;line-height:1.4}
+.seats{display:grid;grid-template-columns:repeat(3,1fr);text-align:center;margin:15px 0}.seats div+div{border-left:1px solid var(--line)}.seats span{display:block;font-size:21px;font-weight:bold}.seats div:nth-child(2){color:var(--blue)}
+.cards{display:grid;grid-template-columns:repeat(14,1fr);padding:10px;text-align:center;border-block:1px solid var(--line);font-variant-numeric:tabular-nums;font-size:clamp(13px,2.9vw,17px)}
+.cards span{color:var(--muted)}.cards em{font-weight:700;font-style:normal}.cards .zero{color:#78899b}
+details{padding:10px 16px;border-top:1px solid var(--line)}summary{cursor:pointer;font-weight:600;min-height:30px}details p,.note{font-size:15px;margin-top:10px}
+table{border-collapse:collapse;width:100%;font-size:15px}td,th{text-align:left;padding:8px 4px;border-bottom:1px solid var(--line)}th{color:var(--muted)}td:first-child{white-space:nowrap}
+.alt,.gone,.paused{display:none}.demo:has(#gap:checked) .normal,.demo:has(#stop:checked) .normal,.demo:has(#gap:checked) .cards,.demo:has(#gap:checked) .seats,.demo:has(#stop:checked) .seats,.demo:has(#stop:checked) .cards{display:none}
+.demo:has(#gap:checked) .gone,.demo:has(#stop:checked) .paused{display:block}.demo:has(#gap:checked) .hero{background:#fff5df}.gone strong{color:#88520a}.alt{padding:32px 14px;text-align:center;color:var(--muted)}
+article p{margin-bottom:16px}article b{margin-right:9px}.below{margin-top:26px}footer{font-size:14px;color:var(--muted)}
+@media(max-width:900px){.split{grid-template-columns:1fr}main{max-width:680px;padding:24px 14px}.seats{font-size:14px}.row{padding:9px}.cards{padding:8px 3px}}
+</style>
+<main>
+<header><small>JJAdvisor　/　V7.5 设计提案　·　离线原型</small>
+<h1>先看出牌，再看依据</h1><p>用 11:21 的「559」还原第 10 轮。下方可以切换状态、展开详情。示例不连接游戏。</p></header>
+<div class="split"><section class="demo">
+<fieldset><legend>预览状态</legend><label><input type="radio" name="state" checked> 轮到我</label><label><input type="radio" id="gap" name="state"> 牌面遮挡</label><label><input type="radio" id="stop" name="state"> 已暂停</label></fieldset>
+<div class="window">
+<div class="row"><b>出牌助手</b><small class="normal">实时 · 第 10 轮</small><small class="gone">正在核对</small><small class="paused">已暂停</small></div>
+<div class="hero">
+<div class="normal">我方领出 · 手牌 5 5 9<strong>出单 5</strong><small>DouZero 建议　·　余牌按出牌记录推算</small></div>
+<div class="gone">暂不显示建议<strong>手牌被遮挡</strong>已保留本局，画面恢复后自动核对</div>
+<div class="paused">实时识别已暂停<strong>暂停中</strong>恢复后重新确认牌桌</div></div>
+<div class="seats"><div>左家 · 地主<span>4 张</span></div><div>我 · 农民<span>3 张</span></div><div>右家 · 队友<span>12 张</span></div></div>
+<div class="cards"><span>王</span><span>2</span><span>A</span><span>K</span><span>Q</span><span>J</span><span>10</span><span>9</span><span>8</span><span>7</span><span>6</span><span>5</span><span>4</span><span>3</span>
+<em class="zero">0</em><em>3</em><em class="zero">0</em><em class="zero">0</em><em>4</em><em>2</em><em>1</em><em>1</em><em>1</em><em>1</em><em>2</em><em class="zero">0</em><em class="zero">0</em><em>1</em></div>
+<div class="gone alt">上次有效记录保存在详情中，待确认后恢复。</div><div class="paused alt">本局记录已保留。返回实时模式后再显示余牌。</div>
+<details open><summary>第 10 轮详情　·　精算中断</summary>
+<p>实战仅有 2 秒推演预算。已比较 41 组分牌，随后画面不清，本次未发布精算结果。</p>
+<table><tr><th>动作</th><th>模型原始分</th><th>出完后剩牌</th></tr>
+<tr><td>单 5</td><td>+0.146</td><td>5、9</td></tr><tr><td>单 9</td><td>+0.028</td><td>对 5</td></tr><tr><td>对 5</td><td>−0.162</td><td>9</td></tr></table>
+<p>原始分用于比较动作，不能直接当作胜率。模型未提供选择理由。</p></details>
+<details><summary>局后复盘　·　实际出了对 5</summary>
+<p>离线重新推演 9 秒，共 288 组。对 5 得分 0.841，单 5 得分 0.792，单 9 得分 0.576。前两项差距小于估计波动范围，尚不能判定哪一手更好。</p>
+<p>实战记录与离线推演分开保存。回放只使用当时已经公开的牌面。</p></details>
+</div>
+<p class="note">实际小窗默认收起详情。保留置顶、暂停和详情入口，F8 暂停或恢复，F9 展开或收起。快捷键默认仅在助手获得焦点时有效。</p>
+</section>
+<section><article><h2>第一批 · 先让建议稳定可信</h2>
+<p><b>01</b>稳定识别后立即显示模型首选。后台推演只写入本轮详情。换人、换牌或进入结算时撤下过期建议，旧任务不能覆盖新一轮。</p>
+<p><b>02</b>左右头像旁的张数分别识别、分别核对。连续稳定读数与本地记录一致才标为已核对。缺一侧只推算该侧，冲突时保留证据并提示核对，不凭数量补牌面。</p>
+<p><b>03</b>沿用本地记牌。托管或短暂遮挡时冻结已确认记录，核对身份、手牌、底牌和出牌变化后恢复。无法确认时隐藏建议，保留上一轮供核对。</p></article>
+<article><h2>第二批 · 减少误操作</h2>
+<p><b>04</b>牌局页默认只读。明确点“手动试算”后才进入独立副本，截图分析同样隔离。返回实战重新核对，不把试算内容带回牌局。</p>
+<p><b>05</b>将“V6 微调”标为“识牌模型”。采集、复核、训练移至设置，切换模型可选择下一局生效。重置本局前明确提示影响。</p>
+<p><b>06</b>记住窗口位置、置顶和展开状态。显示器变化后自动回到可见区域，优先停靠游戏外侧。区分“要不起”“建议过牌”和“暂无法判断”。</p></article>
+<article><h2>第三批 · 用复盘验证算法</h2>
+<p><b>07</b>详情区分模型评分、后台推演和实际出牌。自动标出分歧轮次，保存当时的识别输入、模型版本、用时和取消原因。默认只记结构化日志，图片采集保持可选。</p>
+<p><b>08</b>同一批局面比较不同权重，轮换三种身份并固定分牌，单独看农民配合与残局表现。另做完整对局对照。不能用建议采纳率替代胜率。</p></article></section></div>
+<section class="below"><h2>上线验收</h2>
+<table><tr><th>场景</th><th>通过条件</th></tr>
+<tr><td>模型首答</td><td>稳定帧确认至建议可见的第 95 百分位目标 ≤ 300 毫秒，另记采集至确认耗时。长时间推演不能阻塞界面。</td></tr>
+<tr><td>559 回放</td><td>相同权重和输入仍出单 5。仅详情显示推演分歧。对 5 作为实际动作入账，无手写拆对规则。</td></tr>
+<tr><td>断连与结算</td><td>回放 11:07 断连局，恢复 10 轮历史与 11、9 张余牌。连续结算只记一次，新局无残留。</td></tr>
+<tr><td>余牌校验</td><td>在人工标注的可见帧上分别报告左右读数覆盖率、准确率和误确认数。遮挡、单侧缺失、数字冲突分别回放。</td></tr>
+<tr><td>页面与交互</td><td>100%、125%、150% 缩放和双屏切换不截按钮。切页、查看历史、误点输入框都不重置实战记录。</td></tr></table></section>
+<details><summary>V7.4 可用性评审 · 22 / 40</summary>
+<p>评审采用每项 0–4 分的启发式判断，不代表实测满意度。蓝白界面克制，建议突出，记牌器排列清晰。主要负担集中在详情区，八项检查中有五项需要改善，包括跨页记忆、过早展示高级功能、分组不清、术语难懂和操作结果难预测。</p>
+<table><tr><th>检查项</th><th>评分</th><th>观察</th></tr>
+<tr><td>状态可见</td><td>2</td><td>等待推演时看不到已算出的建议。</td></tr>
+<tr><td>符合牌桌习惯</td><td>3</td><td>牌点顺序熟悉，三家余牌藏在详情。</td></tr>
+<tr><td>用户控制</td><td>2</td><td>可暂停，试算和实战共用状态。</td></tr>
+<tr><td>一致性</td><td>3</td><td>颜色稳定，识牌与决策都叫模型。</td></tr>
+<tr><td>防错</td><td>1</td><td>切换识牌模型直接清局。</td></tr>
+<tr><td>减少记忆</td><td>2</td><td>要在游戏和详情之间对照各家张数。</td></tr>
+<tr><td>操作效率</td><td>2</td><td>有快捷键，窗口位置每次重置。</td></tr>
+<tr><td>简洁性</td><td>3</td><td>主窗简洁，详情混入训练与采集。</td></tr>
+<tr><td>异常恢复</td><td>2</td><td>可恢复断连，单帧不清仍会打断推演。</td></tr>
+<tr><td>帮助提示</td><td>2</td><td>有牌点输入提示，缺少评分与推演中断解释。</td></tr></table></details>
+<footer><p>依据为 V7.4 本地源码、已有界面截图和决策日志。此页是交互方案，验收项尚未在新版程序中实施。</p></footer>
+</main></html>

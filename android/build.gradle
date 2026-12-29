@@ -1,0 +1,24 @@
+plugins { id 'com.android.application' version '8.13.0' }
+
+android {
+    namespace 'local.jjadvisor'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'local.jjadvisor'
+        minSdk 26
+        targetSdk 35
+        versionCode 3
+        versionName '1.2'
+        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64' }
+    }
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('models')
+}
+
+tasks.register('copyModels', Sync) {
+    from('../data') {
+        include 'cards.cfg', 'cards-v6.weights', 'NOTICE.txt', 'JJ-LICENSE.txt', 'Auto_JJ2-LICENSE.txt'
+    }
+    into layout.buildDirectory.dir('models')
+}
+preBuild.dependsOn copyModels
+dependencies { implementation 'org.opencv:opencv:4.11.0' }

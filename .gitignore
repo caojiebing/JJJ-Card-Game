@@ -1,7 +1,10 @@
 .venv/
 .openidea/
+.serena/
 __pycache__/
 build/
 buildlibs/
 dist/
 *.pyc
+jj-source/
+spec-local-backup/
