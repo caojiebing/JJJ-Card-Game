@@ -121,6 +121,20 @@ class DecisionLog:
                                     and event.get('used_cards')==r['cards']):
                                 r['history']=event.get('history')
                                 r['bottom']=event.get('bottom')
+                    for raw in reversed(lines):
+                        if b'"loss_replay"' not in raw:
+                            continue
+                        try:
+                            item=json.loads(raw)
+                        except ValueError:
+                            continue
+                        if (item.get('session')==data.get('session') and
+                                item.get('reviewed_deal')==data.get('deal') and item.get('best')):
+                            best=item['best']
+                            for row in rows:
+                                if row['turn']==best['turn']:
+                                    row.update(auto_replay=best,loss_alternative=best['alternative'])
+                            break
                     self.last_review=rows
                     self.last_stats=data.get('stats',{})
                     return
@@ -136,11 +150,12 @@ class DecisionLog:
             self.last_stats=dict(self.stats)
             self.stats.clear()
             self.write('deal_end',reason=reason,turns=self.turn,review=self.review,stats=self.last_stats,
-                       outcome=outcome,version='9.0')
+                       outcome=outcome,version='10.6')
             self.review=[]
             self.deal+=1
             self.turn=0
             self.previous=None
+            return outcome
 
     def estimate_result(self):
         """Settlement alone does not identify a winner. Keep inference separate from actual moves."""
@@ -263,7 +278,7 @@ class DecisionLog:
             self.pending['analysis']=dict(event=event,**{k:data.get(k) for k in
                 ('elapsed_ms','trials','means','wins','comparison','note','budget','routes','reason',
                  'disagreement','adopted','total','focus','risks','gain','margin','pass_count','tactical','finish_sample','candidates',
-                 'cloud_status','cloud_move','cloud_trials','cloud_gain','cloud_margin')})
+                 'resnet_move','resnet_added','resnet_error','initiative','continuation','adaptive','criterion','early_decision','opponents','handoffs','proof_worlds','closing','forced_control','reused_trials')})
         self.sequence+=1
         try:
             if self.writer is None:

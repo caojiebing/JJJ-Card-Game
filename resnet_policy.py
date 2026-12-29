@@ -50,3 +50,31 @@ def predict(info,seq):
     if len(result)!=len(moves) or not np.isfinite(result).all():
         raise ValueError('Invalid ResNet output')
     return result
+
+
+def ranked(info,count=3):
+    # The table reader pads the first round with empty seats before the
+    # landlord's opening lead. ResNet distinguishes padding from a real pass.
+    seq=info.card_play_action_seq
+    start=next((i for i,m in enumerate(seq) if m),len(seq))
+    return np.argsort(-predict(info,seq[start:]),kind='stable')[:count].tolist()
+
+
+def propose(info):
+    return ranked(info,1)[0]
+
+
+_replies={}
+
+
+def cached_reply(info):
+    """Per-process reuse only for exactly matching network inputs and move order."""
+    key=(info.player_position,bytes(info.player_hand_cards),bytes(info.other_hand_cards),
+         tuple((info.num_cards_left_dict[r],bytes(info.played_cards[r])) for r in ORDER),
+         tuple(map(bytes,info.card_play_action_seq[-32:])),tuple(map(bytes,info.legal_actions)))
+    if key not in _replies:
+        result=propose(info)
+        if len(_replies)>=1024:
+            _replies.clear()
+        _replies[key]=result
+    return _replies[key]

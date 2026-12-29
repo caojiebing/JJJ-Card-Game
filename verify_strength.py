@@ -1,4 +1,4 @@
-"""Check the five live levels, bounded rollouts, and cancellation on state changes."""
+"""Check three visible presets, legacy settings and cancellation on state changes."""
 import json
 import time
 from threading import Event
@@ -58,13 +58,24 @@ def test_window():
         app=advisor.Window(root)
         try:
             root.update()
-            assert app.level.current()==2
+            assert app.level.get()=='深度'
+            assert tuple(app.level['values'])==('快速','深度','精算')
+            for old,new in enumerate((1,1,2,4,4)):
+                advisor.LEVEL_FILE.write_text(str(old),encoding='ascii')
+                assert advisor.saved_level()==new
+            for index,level in enumerate((1,2,4)):
+                app.level.current(index)
+                app.level.event_generate('<<ComboboxSelected>>')
+                root.update()
+                assert advisor.saved_level()==level==app.selected_level()
+                assert app.progress.get()==f'最多 {LEVELS[level][1]:g} 秒'
+            app.level.set('深度')
             with patch.object(advisor,'deepen',side_effect=blocked):
                 for _ in range(3):
                     app.apply(frame,counts,sizes)
                 token=app.stop
                 assert app.search and not token.is_set()
-                app.level.current(4)
+                app.level.set('精算')
                 app.change_level()
                 assert advisor.saved_level()==4 and token.is_set()
                 app.apply(frame,counts,sizes)
@@ -74,7 +85,7 @@ def test_window():
                 app.check_search(token2)
                 assert token2.is_set() and app.result.get()=='等待你的回合'
             app.reset()
-            app.level.current(1)
+            app.level.set('快速')
             late=(('47TQK2','',''),0,'play')
             # Reconstruct the actual cards removed rather than supplying a screenshot bar.
             played=sorted((DECK-Counter(cards('47TQK2345779A'))).elements())

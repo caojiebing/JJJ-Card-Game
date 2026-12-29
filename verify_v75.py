@@ -30,16 +30,16 @@ def verify():
             patch('advisor.Window.scan'),patch('advisor.deepen',side_effect=simulate):
         root=tk.Tk()
         app=advisor.Window(root)
-        app.level.current(4)
+        app.level.set('精算')
         frame=(('955','',''),1,'play')
         history=[('','3444','6888'),('','','T'),('A','2','X'),('','D',''),
                  ('','6777','4AAA'),('','','33'),('55','99',''),('JJ','KK',''),('','TT','KK')]
         game=app.session
         game.seat=1
         game.history=[tuple(map(advisor.cards,row)) for row in history]
-        def observe():
+        def observe(seconds=14):
             for _ in range(3):
-                app.apply(frame,remaining=(4,None),bottom='J74',seconds=14)
+                app.apply(frame,remaining=(4,None),bottom='J74',seconds=seconds)
         try:
             observe()
             assert app.search and app.result.get()==app.session.message and app.headline.get().startswith('出')
@@ -60,15 +60,16 @@ def verify():
             app.fields[0].set('34567')
             app.manual()
             assert app.session is not game and app.result.get()=='出 3 4 5 6 7'
-            app.level.current(0)
+            # The short clock keeps the quick answer on return from manual mode.
+            app.level.set('快速')
             app.toggle()
-            observe()
+            observe(3)
             assert app.session is game and len(game.history)==9 and app.result.get()=='出 5'
             with patch('advisor.filedialog.askopenfilename',return_value='build/table6.png'):
                 app.open_image()
             assert app.offline and app.session is not game
             app.toggle()
-            observe()
+            observe(3)
             assert app.session is game and app.events.turn==1 and len(game.history)==9
             app.model.current(1)
             app.switch_model()

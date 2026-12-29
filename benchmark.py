@@ -1,4 +1,4 @@
-"""Paired games against fixed DouZero opponents. Run from repo root with V6.9 available."""
+"""Paired games against fixed DouZero opponents. Only legacy standard/late modes require V6.9."""
 import os
 os.environ['OPENBLAS_NUM_THREADS']='1'
 from concurrent.futures import ProcessPoolExecutor
@@ -6,6 +6,9 @@ from collections import Counter
 from functools import lru_cache
 import random
 import sys
+import json
+from pathlib import Path
+from hashlib import sha256
 import engine as e
 
 
@@ -44,18 +47,11 @@ def play(seed):
                 kwargs={}
                 mode=sys.argv[2] if len(sys.argv)>2 else 'standard'
                 if p==seat and (mode!='late' or turn>=15):
-                    if new or mode=='resnet':
+                    if new:
                         policy=e.suggest
                     pool=Counter(left+right)
                     bar=(pool[20]+pool[30],)+tuple(pool[x] for x in e.BAR_RANKS)
                     kwargs=dict(bar=bar,remaining=(len(left),len(right)))
-                    if mode=='v85':
-                        policy=e.suggest if new else baseline('8.4')
-                        kwargs['resnet']=True
-                    if mode=='resnet':
-                        kwargs['resnet']=new
-                    if mode=='deep' and new:
-                        kwargs['deep']=True
                     if mode=='late':
                         # Joined after five rounds. Counters stabilize one
                         # frame after the hand on each subsequent turn.
@@ -78,9 +74,129 @@ def play(seed):
     return seat,game(False),game(True)
 
 
+def simulate(seed,profile,cap,seconds):
+    from threading import Event
+    from time import perf_counter
+    seat=seed%3
+    deck=list(e.DECK.elements())
+    random.Random(seed).shuffle(deck)
+    bottom=sorted(deck[17:20])
+    game=e.GameEnv(None)
+    game.card_play_init(dict(landlord=sorted(deck[:20]),landlord_down=sorted(deck[20:37]),
+                             landlord_up=sorted(deck[37:]),three_landlord_cards=bottom.copy()))
+    times=[]
+    searches=slow=insufficient=errors=0
+    while not game.game_over:
+        info=game.game_infoset
+        role=info.player_position
+        moves=info.legal_actions
+        if len(moves)==1:
+            move=moves[0]
+        elif role!=e.ROLES[seat] or profile=='wp':
+            move=moves[int(e.np.argmax(e.scores(role,e.get_obs(info))))]
+        else:
+            start=perf_counter()
+            seq=[[],[]]+info.card_play_action_seq
+            right,left=seq[-2:]
+            hist=list(zip(seq[seat:-2:3],seq[seat+1:-2:3],seq[seat+2:-2:3]))
+            unseen=Counter(info.other_hand_cards)
+            bar=(unseen[20]+unseen[30],)+tuple(unseen[x] for x in e.BAR_RANKS)
+            sizes=tuple(info.num_cards_left_dict[e.ROLES[i]] for i in (seat-1,(seat+1)%3))
+            plans=[]
+            answer=e.suggest(info.player_hand_cards,left,right,seat,hist,bar,sizes,
+                             bottom=bottom,plan=plans,secure=profile=='secure')
+            if plans and profile!='fast':
+                report={}
+                searches+=1
+                answer,_=e.deepen(plans[0],2,Event(),report,seconds,profile=profile,sample_cap=cap)
+                insufficient+=report.get('mode')=='sample' and report['trials']<24
+                errors+='resnet_error' in report
+            elapsed=perf_counter()-start
+            times.append(elapsed)
+            slow+=elapsed>seconds
+            move=[] if answer in ('不出','要不起') else e.cards(answer)
+            if move not in moves:
+                raise ValueError((seed,role,answer,moves))
+        game.players=[role]
+        game.step(None,move)
+    win=int((game.winner=='landlord')==(seat==0))
+    score=(2*win-1)*(2 if seat==0 else 1)*(2**game.bomb_num)
+    return win,score,times,searches,slow,insufficient,errors
+
+
+def pair(args):
+    seed,profiles,cap,seconds=args
+    return seed,[simulate(seed,p,cap,seconds) for p in profiles]
+
+
+def checkpoint(path,profiles,cap,seconds):
+    # Never mix results from different strategies, weights or budgets.
+    files=[Path(__file__),Path(e.secure_finish.__file__),Path(e.cooperation.__file__),Path(e.tempo.__file__),Path(e.hand_plan.__file__),Path(e.control.__file__),Path(e.__file__),Path(e.resnet_policy.__file__),
+           Path(e.evaluate.__code__.co_filename),*sorted(e.DATA.glob('resnet_*.onnx')),
+           *(e.DATA/(role+'.npz') for role in e.ROLES)]
+    signature=[profiles,cap,seconds,[sha256(f.read_bytes()).hexdigest() for f in files]]
+    path.parent.mkdir(parents=True,exist_ok=True)
+    if not path.exists():
+        with path.open('x') as out:
+            print(json.dumps(signature),file=out)
+    done={}
+    with path.open() as src:
+        if json.loads(src.readline())!=signature:
+            raise ValueError('评测参数、代码或模型已变化，请使用新的记录文件')
+        for line in src:
+            seed,values=json.loads(line)
+            done[seed]=values
+    return done
+
+
+def evaluate():
+    import argparse
+    parser=argparse.ArgumentParser()
+    parser.add_argument('count',type=int)
+    parser.add_argument('mode',choices=['deep','resnet','paired'])
+    parser.add_argument('seed',type=int,nargs='?',default=0)
+    parser.add_argument('--profiles',nargs='+',choices=['wp','fast','classic','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
+    parser.add_argument('--workers',type=int,default=4)
+    parser.add_argument('--cap',type=int,default=320)
+    parser.add_argument('--seconds',type=float,default=2.6)
+    parser.add_argument('--resume',type=Path)
+    a=parser.parse_args()
+    if a.count<1 or not 24<=a.cap<=320 or not 0<a.seconds<=2.6:
+        parser.error('count >= 1, 24 <= cap <= 320, 0 < seconds <= 2.6')
+    profiles=a.profiles or dict(deep=['fast','classic'],resnet=['classic','dual'],
+                                paired=['classic','combined'])[a.mode]
+    print(vars(a),profiles,flush=True)
+    seeds=range(a.seed,a.seed+a.count)
+    done=checkpoint(a.resume,profiles,a.cap,a.seconds) if a.resume else {}
+    tasks=((seed,profiles,a.cap,a.seconds) for seed in seeds if seed not in done)
+    with ProcessPoolExecutor(a.workers,initializer=e._warm_models) as pool:
+        for seed,results in pool.map(pair,tasks):
+            if a.resume:
+                with a.resume.open('a') as out:
+                    print(json.dumps([seed,results]),file=out)
+            done[seed]=results
+            if len(done)%30==0:
+                print('completed',len(done),flush=True)
+    rows=[(seed,done[seed]) for seed in seeds]
+    for seat,role in enumerate([*e.ROLES,'all']):
+        group=[r for seed,r in rows if seat==3 or seed%3==seat]
+        if not group:
+            continue
+        for i,name in enumerate(profiles):
+            values=[r[i] for r in group]
+            times=[t for v in values for t in v[2]]
+            diff=Counter(r[i][0]-r[0][0] for r in group)
+            print(role,name,'wins',sum(v[0] for v in values),'/',len(group),
+                  'gained/lost',diff[1],diff[-1],'mean points',round(sum(v[1] for v in values)/len(group),3),
+                  'p95 ms',round(e.np.percentile(times,95)*1000) if times else '-',
+                  'decisions',len(times),'searches/over-budget/under24/model-errors',
+                  *(sum(v[k] for v in values) for k in range(3,7)))
+
+
 if __name__=='__main__':
-    if len(sys.argv)>2 and sys.argv[2] not in ('standard','deep','late','resnet','v85'):
-        raise SystemExit('Choose standard, deep, late, resnet or v85')
+    if len(sys.argv)<3 or sys.argv[2] not in ('standard','late'):
+        evaluate()
+        sys.exit()
     start=int(sys.argv[3]) if len(sys.argv)>3 else 0
     counts=[Counter() for _ in range(3)]
     with ProcessPoolExecutor(5) as workers:

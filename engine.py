@@ -14,6 +14,12 @@ from douzero.env.game import GameEnv, RealCard2EnvCard, EnvCard2RealCard, AllEnv
 from douzero.env.env import get_obs, _cards2array
 from douzero.env.move_detector import get_move_type
 from endgame import allocations, evaluate, legal, remove
+import resnet_policy
+import control
+import hand_plan
+import tempo
+import cooperation
+import secure_finish
 
 DATA = Path(__file__).parent/'data'
 ROLES = ['landlord','landlord_down','landlord_up']
@@ -197,7 +203,7 @@ def finish_groups(rest):
     return ()
 
 
-def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=()):
+def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False):
     # Clockwise play: self, right, left. A visible left play takes precedence.
     if not 1<=len(hand)<=20 or Counter(hand+left+right)-DECK:
         raise ValueError('请核对张数和重复牌')
@@ -264,6 +270,19 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
         if trace is not None:
             trace['reason']='no_response'
         return '要不起'
+    # Left is landlord, right is our partner and acts immediately after us.
+    # Only bypass scoring if every possible last card can finish before landlord.
+    if seat==1 and reliable and remaining[1]==1:
+        pools=late_pools(unseen,bar,remaining,limit=21)
+        if pools:
+            lowest=min(min(pool) for pool in pools)
+            passing=(right and not left) or (len(left)==1 and left[0]<lowest)
+            feed=next((m for m in info.legal_actions if len(m)==1 and m[0]<lowest),None)
+            if passing or feed:
+                if trace is not None:
+                    trace.update(reason='partner_finish',
+                                 legal_moves=[show(m) or '不出' for m in info.legal_actions])
+                return '不出' if passing else show(feed)
     values=scores(role,get_obs(info))
     idx = int(np.argmax(values))
     moves=info.legal_actions
@@ -305,6 +324,11 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
                 trace['policy_override']=dict(from_move=show(moves[idx]),to_move='不出',
                                               score_gap=float(values[idx]-values[moves.index([])]))
             idx=moves.index([])
+    intercept=secure and reliable and secure_finish.must_take(info,seat,remaining)
+    if intercept and not moves[idx]:
+        idx=max((j for j,m in enumerate(moves) if m),key=lambda j:values[j])
+        if trace is not None:
+            trace['forced_control']=True
     small=reliable and len(hand)+sum(remaining)<=15 and sum(remaining)<=8
     if plan is not None and reliable and len(moves)>1:
         pools=late_pools(unseen,bar,remaining,limit=37)
@@ -312,7 +336,7 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
             pools=tuple(p for p in pools if not known-Counter(p))
         if pools:
             plan.append((info,seat,pools,tuple(remaining),idx,values))
-    elif small and len(moves)>1:
+    elif small and len(moves)>1 and not intercept:
         pools=late_pools(unseen,bar,remaining)
         if pools:
             result=evaluate(hand,moves,seat,left,right,pools,remaining[1],known=tuple(info.three_landlord_cards))
@@ -427,7 +451,8 @@ def _rollout_scores(player,state,leaf=False):
     return _worker_cache[key]
 
 
-def rollout(info,seat,first,right,left,depth,deadline,stop,path=None):
+def rollout(info,seat,first,right,left,depth,deadline,stop,path=None,second=False,
+            prefix=None,reference=None,points=False,cached=False):
     """Simulate the next decisions. Each policy sees only its own sampled hand."""
     env=GameEnv(None)
     env.acting_player_position=ROLES[seat]
@@ -437,6 +462,14 @@ def rollout(info,seat,first,right,left,depth,deadline,stop,path=None):
     env.card_play_action_seq=list(info.card_play_action_seq)
     env.last_move_dict=dict(info.last_move_dict)
     env.bomb_num=info.bomb_num
+
+    def outcome(value,extra=0):
+        # The seat and all multipliers already on the table are common to
+        # every choice. Only future bombs change their relative payoff.
+        if not points:
+            return value
+        return np.array([value,value*2**(env.bomb_num-info.bomb_num+extra)])
+
     move=first
     for step in range(depth+1):
         if stop.is_set() or perf_counter()>=deadline:
@@ -449,7 +482,7 @@ def rollout(info,seat,first,right,left,depth,deadline,stop,path=None):
             if hand in actions:
                 if path is not None:
                     path.append(show(hand))
-                return 1. if same_team else -1.
+                return outcome(1. if same_team else -1.,int(hand in bombs))
             if len(actions)==1 and step<depth:
                 move=actions[0]
             else:
@@ -461,17 +494,33 @@ def rollout(info,seat,first,right,left,depth,deadline,stop,path=None):
                     if win:
                         if path is not None:
                             path.extend([show(win),'过','过',show(remove(tuple(hand),tuple(win)))])
-                        return 1. if same_team else -1.
-                estimates=_rollout_scores(player,state,step==depth)
-                best=int(np.argmax(estimates))
+                        rest=list(remove(tuple(hand),tuple(win)))
+                        return outcome(1. if same_team else -1.,int(win in bombs)+int(rest in bombs))
+                if second and step<=3 and step<depth:
+                    try:
+                        best=resnet_policy.cached_reply(state) if cached else resnet_policy.propose(state)
+                    except Exception as error:
+                        raise PolicyUnavailable from error
+                else:
+                    estimates=_rollout_scores(player,state,step==depth)
+                    best=int(np.argmax(estimates))
                 if step==depth:
                     value=float(np.clip(estimates[best],-1,1))
-                    return value if same_team else -value
+                    return outcome(value if same_team else -value)
                 move=state.legal_actions[best]
+            if prefix is not None and step<=3:
+                if not second:
+                    prefix.append(move)
+                elif move!=prefix[step-1]:
+                    prefix=None
+                elif step==3:
+                    # Same three replies on the same deal. The remaining WP
+                    # path is deterministic, including its terminal score.
+                    return reference
         if path is not None:
             path.append(show(move) or '过')
         if len(move)==len(hand):
-            return 1. if same_team else -1.
+            return outcome(1. if same_team else -1.,int(move in bombs))
         if move:
             env.last_pid=player
         for rank in move:
@@ -511,7 +560,72 @@ def pass_evidence(info,seat):
     return tuple(evidence)
 
 
+class HistoryEvidence(tuple):
+    """Distinct enemy passes, including runs. A pass is never a hard constraint."""
+
+
+class StreakEvidence(HistoryEvidence):
+    """Use softer evidence for responses that would consume a control."""
+
+
+def history_evidence(info,seat,*,streaks=False):
+    if any(len(info.played_cards[p])+info.num_cards_left_dict[p]!=(20 if i==0 else 17)
+           for i,p in enumerate(ROLES)):
+        return ()
+    seq=info.card_play_action_seq
+    later=[Counter(),Counter()]
+    seen=set()
+    streak=[None,None]
+    evidence=[]
+    for i in reversed(range(len(seq))):
+        actor=(i+1)%3
+        if not actor:
+            continue
+        if seq[i]:
+            streak[actor-1]=None
+            later[actor-1].update(seq[i])
+            continue
+        j=i-1 if i and seq[i-1] else i-2
+        if j<0 or not seq[j] or ((seat+actor)%3==0)==((seat+j+1)%3==0):
+            streak[actor-1]=None
+            continue
+        lead=seq[j]
+        kind=get_move_type(lead)['type']
+        if kind not in (1,2,3,8,9,10):
+            streak[actor-1]=None
+            continue
+        key=(actor,tuple(lead))
+        repeat=streaks and streak[actor-1]==(kind,len(lead))
+        streak[actor-1]=(kind,len(lead))
+        if key in seen and not repeat:
+            continue
+        strength=.5 if key in seen else 1.3 if repeat else 1.
+        seen.add(key)
+        evidence.append((actor-1,min(lead),len(set(lead)),lead.count(min(lead)),
+                         later[actor-1].copy(),strength*.94**((len(seq)-1-i)//3)))
+    return StreakEvidence(evidence) if streaks else HistoryEvidence(evidence)
+
+
+def history_weight(hands,evidence):
+    penalty=0.
+    counts=list(map(Counter,hands))
+    for side,rank,length,copies,later,recency in evidence:
+        held=counts[side]+later
+        if length==1:
+            # Do not assume a player would split a pair, bomb or rocket.
+            replies=sum(.4 if isinstance(evidence,StreakEvidence) and r>=17 else 1.
+                        for r,n in held.items() if r>rank and n==copies
+                        and not (r>=20 and held[20] and held[30]))
+        else:
+            replies=sum(all(copies<=held[r]<4 for r in range(start,start+length))
+                        for start in range(rank+1,16-length))
+        penalty+=recency*min(2,replies)
+    return .7**min(4.,penalty)
+
+
 def deal_weight(hands,evidence):
+    if isinstance(evidence,HistoryEvidence):
+        return history_weight(hands,evidence)
     # Reconstruct the hand at the pass. Never assume a pass rules out a
     # response: saving a control, a pair or a bomb can be intentional.
     replies=0
@@ -537,22 +651,32 @@ def sampled_deals(pools,sizes,seat,known,limit,evidence=()):
         yield right,left,1
 
 
-def compare_routes(row,stop):
-    """Compare the recorded move and alternatives using only pre-turn evidence."""
+def replay_plan(row):
     plan=[]
     hand,left,right=map(cards,row['cards'])
     history=[tuple(map(cards,turn)) for turn in row['history']]
     bar,sizes=row['used_counts']
     suggest(hand,left,right,row['seat'],history,tuple(bar),tuple(sizes),
             plan=plan,bottom=cards(row.get('bottom') or ''))
+    return plan[0] if plan else None
+
+
+def compare_routes(row,stop):
+    """Compare the recorded move and alternatives using only pre-turn evidence."""
+    plan=replay_plan(row)
     if not plan:
         return []
-    info,seat,pools,sizes,base,values=plan[0]
+    info,seat,pools,sizes,base,values=plan
     choices=[base]
     if row['actual']:
         actual=[] if row['actual']=='不出' else cards(row['actual'])
         if actual in info.legal_actions and actual!=info.legal_actions[base]:
             choices.append(info.legal_actions.index(actual))
+    alternative=row.get('loss_alternative')
+    if alternative:
+        candidate=[] if alternative=='不出' else cards(alternative)
+        if candidate in info.legal_actions and info.legal_actions.index(candidate) not in choices:
+            choices.append(info.legal_actions.index(candidate))
     for j in map(int,np.argsort(-values)):
         if j not in choices and len(choices)<3:
             choices.append(j)
@@ -601,19 +725,40 @@ def start_workers():
         return None
 
 
-def _trial(info,seat,choices,row,depth,deadline,record,stop=None):
+class PolicyUnavailable(Exception):
+    pass
+
+
+def _trial(info,seat,choices,row,depth,deadline,record,dual=False,points=False,stop=None,optimized=False):
     right,left,_=row
     stop=stop or Event()
     paths=[[] for _ in choices] if record else None
+    prefixes=[[] for _ in choices] if dual else None
     outcomes=[rollout(info,seat,info.legal_actions[j],right,left,depth,deadline,stop,
-                      paths[k] if paths else None) for k,j in enumerate(choices)]
-    return outcomes,paths
+                      paths[k] if paths else None,False,prefixes[k] if dual else None,None,points)
+              for k,j in enumerate(choices)]
+    failed=False
+    if dual:
+        # Only combine complete paired runs. Both use the same WP leaf scale.
+        try:
+            extra=[rollout(info,seat,info.legal_actions[j],right,left,depth,deadline,stop,
+                           second=True,prefix=prefixes[k],reference=outcomes[k],points=points,cached=optimized)
+                   for k,j in enumerate(choices)]
+        except PolicyUnavailable:
+            failed=True
+        else:
+            outcomes=[(a+b)/2 for a,b in zip(outcomes,extra)]
+    if record=='short':
+        paths=[path[:7] for path in paths]
+    return outcomes,paths,failed
 
 
-def _ordered_trials(rows,info,seat,choices,depth,deadline,stop,record,pool,boundaries):
+def _ordered_trials(rows,info,seat,choices,depth,deadline,stop,record,pool,boundaries,dual=False,trace=None,interval=4,points=False,optimized=False):
     # Never schedule across a pruning/extension decision. Consume in deal
     # order, even when a later (easier) deal has already finished.
     pending=deque()
+    completed={}
+    active={}
     rows=iter(rows)
     sent=0
     try:
@@ -623,34 +768,56 @@ def _ordered_trials(rows,info,seat,choices,depth,deadline,stop,record,pool,bound
                     return
                 while sent<end and len(pending)<(16 if pool else 1):
                     row=next(rows)
-                    args=(info,seat,tuple(choices),row,depth,deadline,record and sent==0)
-                    future=None
-                    if pool:
+                    args=(info,seat,tuple(choices),row,depth,deadline,record if sent==0 else ('short' if record=='all' else False),
+                          bool(dual and sent%interval==0),points)
+                    # The observation and deadline are fixed within one search.
+                    # Preserve sampling weight even when two allocations coincide.
+                    key=(args[2],tuple(row[0]),tuple(row[1]),args[-2]) if optimized else None
+                    future=active.get(key)
+                    if pool and future is None and key not in completed:
                         try:
-                            future=pool.submit(_trial,*args)
+                            future=pool.submit(_trial,*args,optimized=True) if optimized else pool.submit(_trial,*args)
+                            if optimized:
+                                active[key]=future
                         except (BrokenExecutor,OSError,RuntimeError):
                             pool=None
-                    pending.append((args,future))
+                    pending.append((args,future,key))
                     sent+=1
-                args,future=pending[0]
+                args,future,key=pending[0]
                 try:
-                    if future:
+                    if key in completed:
+                        outcomes,paths,failed=completed[key]
+                        if trace is not None:
+                            trace['reused_trials']=trace.get('reused_trials',0)+1
+                    elif future:
                         while not future.done():
                             if stop.is_set() or perf_counter()>=deadline:
                                 return
                             wait((future,),timeout=.01)
-                        outcomes,paths=future.result()
+                        outcomes,paths,failed=future.result()
                     else:
-                        outcomes,paths=_trial(*args,stop)
+                        outcomes,paths,failed=_trial(*args,stop,optimized)
+                except TimeoutError:
+                    return
                 except (BrokenExecutor,OSError):
                     pool=None
-                    outcomes,paths=_trial(*args,stop)
+                    outcomes,paths,failed=_trial(*args,stop,optimized)
+                if optimized:
+                    active.pop(key,None)
+                    if not failed and len(completed)<1024:
+                        completed[key]=(outcomes,paths,failed)
+                if failed:
+                    dual=False
+                    if trace is not None:
+                        trace['resnet_error']='PolicyUnavailable'
+                elif args[-2] and trace is not None:
+                    trace['dual_trials']=trace.get('dual_trials',0)+1
                 pending.popleft()
                 yield args[3],np.asarray(outcomes),paths
     except TimeoutError:
         return
     finally:
-        for _,future in pending:
+        for _,future,_ in pending:
             if future:
                 future.cancel()
 
@@ -660,9 +827,11 @@ def tactical_choices(moves,seat,sizes,base,values):
     left,right=sizes
     by_size={n:[j for j,m in enumerate(moves) if len(m)==n and m[0]==m[-1]]
              for n in (1,2)}
-    # The right-hand farmer can finish before the landlord gets a turn.
-    if seat==1 and right<=2 and by_size[right]:
-        yield min(by_size[right],key=lambda j:moves[j][0])
+    # Also test feeding a partner across the landlord. Simulate the interception.
+    if seat:
+        partner=sizes[2-seat]
+        if partner<=2 and by_size[partner]:
+            yield min(by_size[partner],key=lambda j:moves[j][0])
     threats=set(sizes if not seat else (sizes[seat-1],))
     if threats.intersection((1,2)):
         if len(moves[base]) in threats and [] not in moves:
@@ -674,21 +843,93 @@ def tactical_choices(moves,seat,sizes,base,values):
                 yield max(by_size[n],key=lambda j:moves[j][0])
 
 
-def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
+def team_candidates(moves,seat,sizes,base,values,finish):
+    # Test a cheap three-card or four-card lead for a short teammate.
+    # Neither the actual partner hand nor a guessed rank is used here.
+    if seat and [] not in moves and sizes[2-seat] in (3,4):
+        n=sizes[2-seat]
+        feeds=[i for i,m in enumerate(moves) if len(m)==n and m not in bombs]
+        if feeds:
+            yield min(feeds,key=lambda i:(get_move_type(moves[i])['rank'],-values[i]))
+    # Include both sides of the bomb decision even if the policy top-k
+    # contains only ordinary plays or only bombs.
+    explosive=moves[base] in bombs
+    alternatives=[i for i,m in enumerate(moves) if (m in bombs)!=explosive]
+    if alternatives and (finish or explosive):
+        yield max(alternatives,key=lambda i:values[i])
+
+
+def points_choice(info,seat,sizes,choices,means,payoff,squared,n,finish):
+    """Break close WP decisions using paired net units and teammate control."""
+    if n<24:
+        return None
+    moves=[info.legal_actions[i] for i in choices]
+    # Right farmer led, landlord passed. Passing returns control immediately
+    # to our short partner. Never interrupt a one-move finish to do so.
+    right,left=info.card_play_action_seq[-2:]
+    partner_leads=(seat==1 and right and not left) or (seat==2 and left)
+    if (seat==1 and right and not left and sizes[1]<=3 and sizes[0]>2
+            and [] in moves and moves[0]):
+        k=moves.index([])
+        rest=list(remove(tuple(info.player_hand_cards),tuple(moves[0])))
+        if (rest and get_move_type(rest)['type']==15 and means[k]>=max(means)-.015
+                and payoff[k]>=payoff[0]):
+            return k,'partner_control'
+    if not any(m in bombs for m in moves):
+        return None
+    for k in np.argsort(-payoff,kind='stable'):
+        if k==0:
+            break
+        if means[k]<max(means)-.03 or (moves[k] in bombs)==(moves[0] in bombs):
+            continue
+        # An optimistic WP leaf is insufficient to spend a bomb for profit.
+        # A tactical rescue with a clear win-rate gain is handled separately.
+        if moves[k] in bombs and (not finish or means[k]<.30 or partner_leads):
+            continue
+        delta=payoff[k]-payoff[0]
+        variance=max(0.,(squared[k]-delta**2/n)/(n-1))
+        if delta/n>.08+2.6*(variance/n)**.5:
+            return int(k),'bomb_value'
+    return None
+
+
+def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',sample_cap=None):
     """Only score complete paired trials, using identical deals across choices."""
+    if profile=='secure':
+        restricted=secure_finish.take_control(plan)
+        forced_control=restricted is not plan
+        if trace is not None and forced_control:
+            trace['forced_control']=True
+        plan=restricted
     info,seat,pools,sizes,base,values=plan
     _,budget,width,depth,limit=LEVELS[level]
+    if profile not in ('classic','dual','history','combined','points','control','planning','streaks','tempo','team','secure'):
+        raise ValueError(profile)
+    optimized=profile=='secure' and level>=2
+    cooperative=profile in ('team','secure') and level>=2
+    strategic=profile in ('tempo','team','secure') and level>=2
+    planning=profile in ('planning','streaks','tempo','team','secure') and level>=2
+    enhanced=profile in ('control','planning','streaks','tempo','team','secure') and level>=2
+    threatened=enhanced and (min(sizes) if not seat else sizes[seat-1])<=4
+    points=profile in ('points','control','planning','streaks','tempo','team','secure') and level>=2
+    dual=profile in ('dual','combined','points','control','planning','streaks','tempo','team','secure') and level>=2
+    if sample_cap is not None:
+        limit=min(limit,sample_cap)
     if seconds is not None:
         budget=min(budget,max(0.,seconds))
     known=tuple(info.three_landlord_cards or ())
     if trace is not None:
-        trace.update(budget=budget,known=show(known))
+        trace.update(budget=budget,known=show(known),profile=profile)
     moves=info.legal_actions
     original=show(moves[base]) or '不出'
     if trace is not None:
         trace.update(base=original,level=level)
     if not budget or stop.is_set():
         return original,'即时'
+    if profile=='secure' and len(moves)==1 and forced_control:
+        if trace is not None:
+            trace['reason']='forced_control'
+        return original,'必须接牌'
     started=perf_counter()
     deadline=started+budget
     small=sum(sizes)<=8 and len(info.player_hand_cards)+sum(sizes)<=15
@@ -698,9 +939,19 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
             if trace is not None:
                 trace.update(reason='forced_finish',closing=show(forced))
             return show(forced),'可控两手收尾'
+    if optimized:
+        proof=secure_finish.prove(plan,min(deadline,started+min(.16,budget*.10)),stop)
+        if proof and not stop.is_set() and perf_counter()<deadline:
+            j,worlds=proof
+            answer=show(moves[j]) or '不出'
+            if trace is not None:
+                trace.update(reason='forced_finish',proof_worlds=worlds,closing=answer)
+            return answer,'全分牌可胜'
     # Reserve most of the clock for policy rollouts if the larger tree times out.
     extended=(level>=2 and 9<=sum(sizes)<=10
               and len(info.player_hand_cards)+sum(sizes)<=15)
+    if enhanced and min(sizes)<=4 and sum(sizes)<=11 and len(moves)<=12:
+        extended=extended or len(info.player_hand_cards)+sum(sizes)<=16
     if small or extended:
         remaining=max(0.,deadline-perf_counter())
         allowance=remaining if small else min(.85,remaining*.25)
@@ -766,6 +1017,10 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
                 if trace is not None:
                     trace['tactical']=show(moves[j])
                 break
+    if threatened and not short_hand:
+        for j in control.guards(moves,values,sizes,seat):
+            if j not in choices:
+                choices.append(j)
     if short_hand:
         # Compare every legal first move, including pass, on the same deals.
         choices=[base]+[j for j in range(len(moves)) if j!=base]
@@ -779,6 +1034,21 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
             if j not in choices and (intact or (kind in (2,8,9) and kind not in kinds)):
                 choices.append(j)
                 kinds.add(kind)
+    costs={}
+    partner_leads=(seat==2 and info.card_play_action_seq[-1]) or (
+        seat==1 and not info.card_play_action_seq[-1] and info.card_play_action_seq[-2])
+    if planning and min(sizes)>4 and not partner_leads and moves[base]:
+        try:
+            costs=hand_plan.plans(info.player_hand_cards,moves,min(deadline,scan_start+.04),stop)
+        except TimeoutError:
+            if trace is not None:
+                trace['planning_timeout']=True
+        else:
+            alternative=hand_plan.nominate(moves,base,values,costs)
+            if alternative is not None and alternative not in choices:
+                choices.append(alternative)
+            if trace is not None:
+                trace['remaining_turns']={show(moves[j]):costs[j][0] for j in choices if j in costs}
     # For small unknown pools, merge equal-rank deals and retain their
     # physical multiplicities. Simulate every candidate until someone wins.
     terminal=False
@@ -789,9 +1059,47 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
             choices=[base]+[i for i in range(len(moves)) if i!=base]
             depth=3*(len(info.player_hand_cards)+sum(sizes))
     full=terminal or min(sizes)<=2
+    # Compare the two policies on identical deals. Their raw scores have
+    # different scales, so only compare outcomes on a shared scale.
+    challenger=None
+    if not terminal and not stop.is_set() and perf_counter()<deadline:
+        try:
+            nominations=resnet_policy.ranked(info) if dual else [resnet_policy.propose(info)]
+            challenger=nominations[0]
+            if dual and challenger==base:
+                nominations=nominations[:1]
+        except Exception as error:
+            # Missing runtime, corrupt weights or a failed native inference.
+            if trace is not None:
+                trace['resnet_error']=type(error).__name__
+        else:
+            if trace is not None:
+                trace.update(resnet_move=show(moves[challenger]) or '不出',
+                             resnet_added=challenger not in choices)
+            for index in nominations:
+                if index not in choices:
+                    choices.append(index)
+    points=points and not full
     # A fixed horizon can prefer spending a bomb to regain the lead even
     # when the same deals lose more often after play continues.
     finish_sample=(short_hand or level==4) and not full
+    if points:
+        for j in team_candidates(moves,seat,sizes,base,values,finish_sample):
+            if j not in choices:
+                choices.append(j)
+    # A short horizon can reward winning the trick with a joker even when
+    # it is the last way back in. Compare complete games in close response sets.
+    if (cooperative and not full and not finish_sample and len(info.last_move)==1
+            and len(choices)<=4 and values[base]<0 and moves[base]!=[30]
+            and any(moves[j]==[30] for j in choices)):
+        finish_sample=True
+        if trace is not None:
+            trace['joker_check']=True
+    if threatened and full and not terminal:
+        splits=short_deals(pools,sizes,seat,known)
+        if len(splits)*len(choices)<=96 and len(info.player_hand_cards)+sum(sizes)<=22:
+            terminal=True
+            depth=3*(len(info.player_hand_cards)+sum(sizes))
     if finish_sample:
         # At most two passes between plays. Score only actual simulated wins.
         depth=3*(len(info.player_hand_cards)+sum(sizes))
@@ -802,35 +1110,56 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
         rows=splits if terminal else short_deals(pools,sizes,seat,known)
         possible=sum(weight for _,_,weight in rows)
     else:
-        evidence=pass_evidence(info,seat) if level>=2 else ()
+        infer=history_evidence if profile in ('history','combined','points','control','planning','streaks','tempo','team','secure') else pass_evidence
+        if profile=='streaks' and level>=2:
+            evidence=history_evidence(info,seat,streaks=True)
+        else:
+            evidence=infer(info,seat) if level>=2 else ()
         if trace is not None:
             trace['pass_count']=len(evidence)
         rows=sampled_deals(pools,sizes,seat,known,2*limit if level>=3 else limit,evidence)
+    if cooperative:
+        styles=cooperation.tendencies(info,seat,ROLES)
+        if trace is not None:
+            trace['opponents']=styles
+        handoffs=Counter()
+    if strategic:
+        routes={j:tempo.Routes() for j in choices}
+        simple=(not full and not finish_sample and min(sizes)>5 and len(choices)<=4
+                and all(moves[j] not in bombs for j in choices))
+        if trace is not None:
+            trace['adaptive']='simple' if simple else 'deep'
     totals=np.zeros(len(choices))
     squared=np.zeros(len(choices))
+    if threatened:
+        exits=np.zeros(len(choices))
+    if points:
+        payoff=np.zeros(len(choices))
+        payoff_squared=np.zeros(len(choices))
     trials=covered=pairs=0
     labels=[show(moves[j]) or '不出' for j in choices]
-    # Newly scheduled trials can include a late challenger. Keep the local
-    # totals independent of how many earlier trials were already in flight.
-    scheduled=choices.copy()
-    candidate=None
-    paired=[]
     checkpoint=.25
     risks=Counter()
     boundaries=[len(rows)] if full else [limit]
     prune=(not full and not short_hand and level>=3 and len(choices)>3
            and len(info.player_hand_cards)<=9 and limit>12)
+    trim=cooperative and not full and not short_hand and len(choices)>4 and not prune and limit>12
+    if trim:
+        boundaries.insert(0,12)
     if not full and level>=3:
         if prune:
             boundaries.insert(0,12)
         boundaries.append(2*limit)
     for (right,left,weight),outcomes,paths in _ordered_trials(
-            rows,info,seat,scheduled,depth,deadline,stop,trace is not None,pool,boundaries):
+            rows,info,seat,choices,depth,deadline,stop,'all' if strategic else trace is not None,pool,boundaries,
+            dual and not full and challenger is not None,trace,8 if challenger==base else 4,points,optimized):
         trials+=1
         covered+=weight
-        if len(outcomes)>len(choices):
-            paired.append(outcomes[-1]-outcomes[:-1])
-            outcomes=outcomes[:-1]
+        if strategic and paths:
+            for j,path in zip(choices,paths):
+                routes[j].add(path,weight)
+                if cooperative and seat and sizes[2-seat]<=4:
+                    handoffs[j]+=weight*cooperation.handoff(path,seat,sizes[2-seat])
         if trace is not None:
             opponents=(right,left) if seat==0 else (left,) if seat==1 else (right,)
             for opponent in opponents:
@@ -844,36 +1173,49 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
                 risks['last_pair']+=weight
         if any(len(h)==2 and h[0]==h[1] for h in (left,right)):
             pairs+=weight
+        if points:
+            outcomes,units=outcomes.T
+            payoff+=units
+            payoff_squared+=(units-units[0])**2
+        if threatened:
+            for k,j in enumerate(choices):
+                if control.exposed(seat,info.card_play_action_seq,moves[j],right,left):
+                    exits[k]+=weight
         totals+=weight*outcomes
         squared+=(outcomes-outcomes[0])**2
         # Keep the baseline and two challengers on identical deals. Never
         # prune exhaustive searches or compare candidates with unequal counts.
-        if prune and trials==12:
+        if (prune or trim) and trials==12:
             ranking=sorted(range(1,len(choices)),key=lambda k:totals[k]+4*values[choices[k]],reverse=True)
             keep=[0,*ranking[:2]]
             if preserve is not None and choices.index(preserve) not in keep:
                 keep[-1]=choices.index(preserve)
+            if challenger is not None and choices.index(challenger) not in keep:
+                keep.append(choices.index(challenger))
+            if trim:
+                protected={preserve,challenger}
+                if any(row['style']=='留炸' for row in styles.values()):
+                    # Keep a high single/pair available for a later interception.
+                    for size in (1,2):
+                        replies=[j for j in choices if len(moves[j])==size]
+                        if replies:
+                            protected.add(max(replies,key=lambda j:moves[j][0]))
+                if seat and sizes[2-seat]<=4:
+                    protected.update(j for j in choices if len(moves[j])==sizes[2-seat])
+                if threatened:
+                    protected.add(choices[int(np.argmin(exits))])
+                keep=cooperation.focus(choices,totals,squared,trials,moves,protected)
             if trace is not None:
                 trace['focus']=[labels[k] for k in keep]
             choices[:]=[choices[k] for k in keep]
-            scheduled[:]=choices
             labels=[labels[k] for k in keep]
             totals,squared=totals[keep],squared[keep]
-        if cloud is not None and (not prune or trials>=12) and cloud.done():
-            try:
-                move,status=cloud.result()
-            except Exception:
-                # A failed remote task must never discard completed local trials.
-                move,status=None,'请求失败'
-            cloud=None
-            if trace is not None:
-                trace.update(cloud_status=status,cloud_move=move)
-            if move and move not in labels and not full:
-                candidate=next((i for i,m in enumerate(moves) if (show(m) or '不出')==move),None)
-                if candidate is not None:
-                    scheduled.append(candidate)
+            if threatened:
+                exits=exits[keep]
+            if points:
+                payoff,payoff_squared=payoff[keep],payoff_squared[keep]
         if trace is not None:
-            if paths:
+            if paths and trials==1:
                 trace['routes']=list(zip(labels,paths))
             elapsed=perf_counter()-started
             # Keep every completed group for cancellation. Only publish at
@@ -888,22 +1230,29 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
                 trace['partial']=trace['latest']
                 if elapsed>=checkpoint:
                     checkpoint=.5 if elapsed<.5 else 1. if elapsed<1 else int(elapsed)+1.
+        if strategic and simple and tempo.settled(totals,squared,trials):
+            if trace is not None:
+                trace['early_decision']=True
+            break
         # Live players often act before the entire budget expires. Only
         # stop early on a clear paired advantage at fixed checkpoints.
-        if (not full and level>=3 and trials in (48,96,192) and trace is not None
-                and trace.get('clock_seconds') is not None and cloud is None and candidate is None
+        if (not full and level>=3 and trials in (48,96,192,384,576,768,960) and trace is not None
+                and trace.get('clock_seconds') is not None
                 and not stop.is_set()):
             estimates=totals/covered if finish_sample else (totals+4*values[choices])/(covered+4)
             leader=int(np.argmax(estimates))
             delta=totals[leader]-totals[0]
             variance=max(0.,(squared[leader]-delta*delta/trials)/(trials-1))
-            if estimates[leader]-estimates[0]>.08+3.5*(variance/trials)**.5:
+            error=(variance/trials)**.5
+            cutoff=max(.02,3*error) if finish_sample and trials>=384 else .08+3.5*error
+            if (estimates[leader]-estimates[0]>cutoff
+                    and np.count_nonzero(estimates==estimates[leader])==1):
                 trace['early_decision']=True
                 break
         if not full and trials==limit and level>=3:
             # Spend spare time only on a meaningful challenge to the model.
             scores_now=totals/covered if finish_sample else (totals+4*values[choices])/(covered+4)
-            if max(scores_now)-scores_now[0]<=.05:
+            if max(scores_now)-scores_now[0]<=(.02 if finish_sample and trials>=384 else .05):
                 break
             if trace is not None:
                 trace['extended']=True
@@ -937,32 +1286,75 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,cloud=None):
         margin=2.6*(variance/trials)**.5
     # For a sufficiently large sample of final outcomes require both a
     # meaningful advantage and statistical separation, without adding them.
-    threshold=max(.05,margin) if finish_sample and trials>=64 else .05+margin
+    # Terminal scores are +/-1 for our side. A .02 gap is one win percentage point.
+    minimum=.02 if finish_sample and trials>=384 else .05
+    threshold=max(minimum,margin) if finish_sample and trials>=64 else minimum+margin
     if not full and trials<24:
         reason='few_samples'
-    elif gain<=.05:
+    elif gain<=minimum:
         reason='small_gain'
     elif gain<=threshold:
         reason='uncertain'
     else:
         reason='improved'
+    if points and trials>=24 and reason!='improved':
+        selected=points_choice(info,seat,sizes,choices,means,payoff,payoff_squared,trials,finish_sample)
+        if trace is not None:
+            trace['net_units']=list(zip(labels,(payoff/trials).tolist()))
+        if selected:
+            best,criterion=selected
+            reason='improved'
+            if trace is not None:
+                trace.update(criterion=criterion,selected=labels[best],
+                             net_gain=float((payoff[best]-payoff[0])/trials))
+    if cooperative and seat and points and sizes[2-seat]<=4 and trials>=24:
+        if trace is not None:
+            trace['handoffs']={label:handoffs[j] for j,label in zip(choices,labels)}
+        if reason!='improved':
+            k=cooperation.prefer(info,seat,sizes,choices,means,payoff,
+                                 exits if threatened else None,handoffs,trials)
+            if k is not None:
+                best=k
+                reason='improved'
+                gain=float(means[k]-means[0])
+                if trace is not None:
+                    trace.update(criterion='partner_handoff',selected=labels[k])
+    if strategic and costs and points and trials>=24 and reason!='improved':
+        k=tempo.prefer(routes,choices,moves,means,payoff,costs)
+        if k is not None:
+            best=k
+            reason='improved'
+            gain=float(means[k]-means[0])
+            if trace is not None:
+                trace.update(criterion='initiative',selected=labels[k])
+    if costs and points and trials>=24 and reason!='improved':
+        k=hand_plan.prefer(moves,choices,costs,means,payoff)
+        if k is not None:
+            best=k
+            reason='improved'
+            gain=float(means[k]-means[0])
+            if trace is not None:
+                trace.update(criterion='hand_plan',selected=labels[k],
+                             plan_before=costs[base],plan_after=costs[choices[k]])
+    if threatened and (full or trials>=24):
+        risk=exits/covered
+        if trace is not None:
+            trace['exit_risk']=list(zip(labels,risk.tolist()))
+        if reason!='improved':
+            k=control.block(info.player_hand_cards,[moves[j] for j in choices],means,
+                            risk,payoff if points else None)
+            if k is not None:
+                best=k
+                reason='improved'
+                gain=float(means[k]-means[0])
+                if trace is not None:
+                    trace.update(criterion='block_exit',selected=labels[k])
     if trace is not None:
         trace.update(reason=reason,gain=gain,margin=float(margin),
                      means=[(show(moves[j]) or '不出',float(v)) for j,v in zip(choices,means)])
     pick=choices[best] if reason=='improved' else base
-    if candidate is not None and trace is not None:
-        trace['cloud_trials']=len(paired)
-    if candidate is not None and len(paired)>=32 and not stop.is_set():
-        # Require an advantage over both the selected move and the strongest
-        # local alternative on the identical suffix, never raw model votes.
-        delta=np.asarray(paired)[:,[choices.index(pick),best]]
-        gains=delta.mean(axis=0)
-        margins=2.6*delta.std(axis=0,ddof=1)/len(paired)**.5
-        if trace is not None:
-            trace.update(cloud_gain=float(gains[0]),cloud_margin=float(margins[0]))
-        if np.all(gains>.05+margins):
-            pick=candidate
-            if trace is not None:
-                trace.update(reason='cloud_verified',local_reason=reason)
+    if strategic and trace is not None and (full or trials>=24):
+        trace['continuation']=routes[pick].summary()
+        trace['initiative']={label:[routes[j].leads,routes[j].turns] for j,label in zip(choices,labels)}
     note=f'遍历 {covered} 种' if full else f'推演 {trials} 组'
     return show(moves[pick]) or '不出',note

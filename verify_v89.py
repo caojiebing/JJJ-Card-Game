@@ -4,8 +4,6 @@ from pathlib import Path
 import socket
 import ssl
 from tempfile import TemporaryDirectory
-from threading import Event
-from time import monotonic, sleep
 import tkinter as tk
 from unittest.mock import patch
 
@@ -58,58 +56,33 @@ def transport():
 
 
 def window():
-    ready=Event()
-    def probe(config):
-        ready.wait(2)
-        return True,'模型可用 · 0.35 秒'
-    with TemporaryDirectory() as tmp,patch('advisor.SAMPLE_DIR',Path(tmp)/'s'),patch(
-            'advisor.Window.scan'),patch('advisor.messagebox.askyesno',return_value=True),patch(
-            'cloud_api.probe',side_effect=probe) as api:
+    with TemporaryDirectory() as tmp,patch('advisor.SAMPLE_DIR',Path(tmp)/'s'),patch('advisor.Window.scan'):
         root=tk.Tk()
         root.withdraw()
         app=advisor.Window(root)
-        def finish():
-            ready.set()
-            deadline=monotonic()+3
-            while app.test_job and monotonic()<deadline:
-                root.update()
-                sleep(.01)
-            assert not app.test_job and app.test_button.cget('state')=='normal'
         try:
             app.open_tab(3)
             root.update_idletasks()
-            assert app.test_button.master.winfo_reqwidth()<=app.tabs.winfo_reqwidth()
-            app.test_button.invoke()
-            assert 'Key' in app.test_note.cget('text') and not api.called
-            app.cloud_key.insert(0,'mock-secret')
-            app.cloud_space.insert(0,'https://bad')
-            app.test_button.invoke()
-            assert not api.called
-            app.cloud_space.delete(0,'end')
-            app.test_button.invoke()
-            assert app.test_button.cget('state')=='disabled'
-            app.test_button.invoke()
-            app.cloud_key.insert('end','2')
-            finish()
-            assert api.call_count==1 and '可用' not in app.test_note.cget('text')
-            app.test_button.invoke()
-            finish()
-            assert '模型可用' in app.test_note.cget('text') and not app.cloud_config
-            app.cloud_button.invoke()
-            assert not app.cloud_key.get()
-            app.test_button.invoke()
-            finish()
-            assert api.call_args.args[0]==('bailian','','mock-secret2') and app.cloud_config
-            app.cloud_button.invoke()
-            assert '模型可用' not in app.test_note.cget('text')
+            page=app.model.master.master
+            assert str(page)==app.tabs.select()
+            assert all(row.winfo_reqwidth()<=app.tabs.winfo_reqwidth() for row in page.winfo_children())
+            assert not hasattr(app,'cloud_key') and not hasattr(app,'test_button')
+            assert app.model.get() and app.train_button.winfo_manager() and app.review_button.winfo_manager()
+            app.collect_box.invoke()
+            assert '本地采集中' in root.title()
+            app.collect_box.invoke()
+            assert root.title().startswith('出牌助手 V') and '本地采集中' not in root.title()
+            size=(root.winfo_reqwidth(),root.winfo_reqheight())
+            for i in (0,1,2,3):
+                app.open_tab(i)
+                root.update_idletasks()
+                assert size==(root.winfo_reqwidth(),root.winfo_reqheight())
         finally:
-            ready.set()
             root.destroy()
             app.pool.shutdown()
-        assert all(b'mock-secret' not in p.read_bytes() for p in Path(tmp).rglob('*') if p.is_file())
 
 
 if __name__=='__main__':
     transport()
     window()
-    print('V8.9 OK')
+    print('Settings OK')

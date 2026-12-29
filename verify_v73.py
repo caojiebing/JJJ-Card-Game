@@ -85,7 +85,7 @@ def test_clock():
             stop.wait(3)
             return 'A','过期'
         try:
-            app.level.current(4)
+            app.level.set('精算')
             with patch('advisor.deepen',side_effect=run):
                 for _ in range(3):
                     app.apply(frame,remaining=(16,19))

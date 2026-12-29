@@ -90,7 +90,7 @@ def test_modes():
         try:
             for seconds,expected in [(10,'出 8 8'),(4,'出 8 8'),(3,'建议过牌')]:
                 app.reset()
-                app.level.current(4)
+                app.level.set('精算')
                 app.session.seat=0
                 app.session.history=list(history)
                 for _ in range(3):

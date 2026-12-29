@@ -14,10 +14,21 @@ LABELS = '3456789TJQKA2XD'
 net_lock=Lock()
 active_model='cards-v6.weights'
 
+def weight_bytes(path):
+    # The single-file build stores only the changed region of the original model.
+    if path==DATA/'cards.weights' and not path.exists():
+        patch=(DATA/'cards-original.patch').read_bytes()
+        start=int.from_bytes(patch[:8],'little')
+        raw=np.fromfile(DATA/'cards-v6.weights',np.uint8)
+        raw[start:start+len(patch)-8]=np.frombuffer(patch,np.uint8,offset=8)
+        return raw
+    return np.fromfile(path,np.uint8)
+
+
 @lru_cache(2)
 def network(model='cards-v6.weights'):
     cfg = np.fromfile(DATA/'cards.cfg', np.uint8)
-    weights = np.fromfile(DATA/model, np.uint8)
+    weights = weight_bytes(DATA/model)
     return cv2.dnn.readNetFromDarknet(cfg, weights)
 
 

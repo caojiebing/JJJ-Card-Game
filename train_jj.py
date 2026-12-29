@@ -8,13 +8,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from jj_recognition import LABELS, DATA
+from jj_recognition import LABELS, DATA, weight_bytes
 from samples import regions
 
 
 def load_net(path):
     return cv2.dnn.readNetFromDarknet(np.fromfile(DATA/'cards.cfg',np.uint8),
-                                      np.fromfile(path,np.uint8))
+                                      weight_bytes(path))
 
 
 def augment(area):
@@ -72,7 +72,7 @@ def fit(directory,out):
             trained.add(key)
     if not trained:
         raise ValueError('No reviewed samples with matched boxes')
-    raw=bytearray((DATA/'cards.weights').read_bytes())
+    raw=bytearray(weight_bytes(DATA/'cards.weights'))
     weights=net.getLayer('conv_36').blobs[0].reshape(60,128)
     offset=raw.find(weights.tobytes())
     if offset<0:

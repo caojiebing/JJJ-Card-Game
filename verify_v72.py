@@ -39,7 +39,7 @@ def test_window():
     with TemporaryDirectory() as tmp,patch('advisor.Window.scan'),patch('advisor.SAMPLE_DIR',Path(tmp)/'s'):
         app=advisor.Window(root)
         try:
-            app.level.current(4)
+            app.level.set('精算')
             app.expand()
             app.tabs.select(1)
             root.update()
@@ -70,7 +70,7 @@ def test_window():
                 assert token.is_set() and app.result.get()=='出 3'
                 assert task.call_args.args[-1]==5.4
             app.cancel_search()
-            app.level.current(1)
+            app.level.set('快速')
             apply(hand,'','','play',(13,10),13)
             app.search.result(timeout=5)
             apply(hand,'','','play',(13,10),4)

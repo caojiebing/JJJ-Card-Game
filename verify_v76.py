@@ -22,7 +22,7 @@ def check():
         after='2AJJ877655543'
         def initial(level):
             app.reset()
-            app.level.current(level)
+            app.level.set(level)
             app.session.seat=2
             app.session.history=[tuple(map(cards,row)) for row in
                                  [('7','8','Q'),('K','','A'),('X','','D')]]
@@ -37,7 +37,7 @@ def check():
             repeat(after,'J','8','play',(None,n),4)
             assert '剩 4 秒' in app.context.get()
         try:
-            initial(4)
+            initial('精算')
             start=perf_counter()
             while perf_counter()-start<4 and app.shown_trials<2:
                 root.update()
@@ -67,7 +67,7 @@ def check():
             assert [p[0] for p in row['comparison_paths']][:2]==['3 5 5 5','6']
             assert '实出' in app.recap.get('1.0','end')
             for n,age in [(15,1.4),(16,35),(None,1.4)]:
-                initial(0)
+                initial('快速')
                 recover(n,age)
                 assert app.session.gaps and not app.session.plan
             rows=[json.loads(l) for l in (app.events.directory/'decisions.jsonl').read_text(encoding='utf8').splitlines()]

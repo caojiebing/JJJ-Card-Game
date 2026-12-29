@@ -1,4 +1,5 @@
 import os
+import sys
 
 # Workers already run in parallel. Set this before freeze_support and any
 # NumPy import so the packaged child processes don't each use every core.
@@ -8,9 +9,11 @@ if __name__=='__main__':
     from multiprocessing import freeze_support
     freeze_support()
 
+SEARCH_PROFILE='secure' if '--experimental-search' in sys.argv else 'classic'
+APP_TITLE='出牌助手 V10.6'+(' · 实验推演' if SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure') else '')
+
 import tkinter as tk
 import advisor_theme as theme
-import cloud_api
 from advisor_theme import BG, INK, MUTED, ACCENT, SOFT, LINE, FONT, WARN
 from threading import Event
 from time import perf_counter
@@ -25,6 +28,11 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from engine import cards, suggest, get_move_type, show, bid_score, HistoryConflict, LEVELS, deepen
 from engine import compare_routes, start_workers
+import tempo
+import cooperation
+import loss_replay
+import regression_cases
+import bidding
 from endgame import legal
 from action_history import ActionTrail, follows, valid_transition
 from vision import capture, read, user, landlord, turn_state, bottom_cards, turn_seconds
@@ -76,13 +84,17 @@ def screenshot_table(image):
 
 
 LEVEL_FILE=SAMPLE_DIR.parent/'strength.txt'
+# Keep engine IDs stable for saved preferences and decision logs.
+VISIBLE_LEVELS=(1,2,4)
 
 
 def saved_level():
     try:
         n=int(LEVEL_FILE.read_text(encoding='ascii'))
-        if 0<=n<len(LEVELS):
+        if n in VISIBLE_LEVELS:
             return n
+        if n in (0,3):
+            return 1 if n==0 else 4
     except (OSError,ValueError):
         pass
     return 2
@@ -187,7 +199,9 @@ class Advisor:
                 self.previous=frame
                 return '识别中'
             try:
-                score=bid_score(cards(hand),int(state[-1]))
+                minimum=int(state[-1])
+                score=(bidding.recommend(cards(hand),minimum,trace,points=SEARCH_PROFILE in ('points','control','planning','tempo','team','secure'))
+                       if SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure') else bid_score(cards(hand),minimum))
             except ValueError:
                 self.previous=None
                 return '请核对叫分手牌'
@@ -326,7 +340,8 @@ class Advisor:
         else:
             try:
                 move=suggest(h,l,r,seat,self.history,bar,remaining,
-                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom)
+                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom,
+                             secure=SEARCH_PROFILE=='secure' and not self.gaps and not self.incomplete)
                 message=display_move(move)
             except HistoryConflict:
                 # Never delete a committed turn just to make an OCR conflict disappear.
@@ -370,22 +385,10 @@ class Vote:
             return False
         return (len(self.frames)>=2 and self.frames[-2]==frame) or self.frames.count(frame)>=3
 
-
-
-def cloud_summary(data):
-    if not data.get('cloud_move'):
-        return '云端复核 · '+data['cloud_status']
-    count=data.get('cloud_trials')
-    label=f'单独对比 {count} 组' if count is not None else '已在候选中'
-    if data.get('reason')=='cloud_verified':
-        label+=' · 已采用' if data.get('adopted') else ' · 未切换'
-    return f"云端建议 {data['cloud_move']} · {label} · {data['cloud_status']}"
-
-
 class Window:
     def __init__(self,root):
         self.root=root
-        root.title('出牌助手 V9.0')
+        root.title(APP_TITLE)
         root.attributes('-topmost',True)
         root.resizable(False,False)
         theme.configure(root)
@@ -403,10 +406,9 @@ class Window:
         self.pool=ThreadPoolExecutor(1)
         self.row_cache=jj_recognition.RowCache()
         self.analysis=ThreadPoolExecutor(1)
-        self.cloud_pool=ThreadPoolExecutor(2)
-        self.cloud_config=self.cloud_job=self.cloud_turn=None
         self.workers=None
         self.replay_pool=ThreadPoolExecutor(1)
+        self.loss_stop=Event()
         self.search=None
         self.active_key=None
         self.final_move=None
@@ -461,9 +463,9 @@ class Window:
         strength=tk.Frame(root,bg=SOFT,padx=12,pady=6)
         strength.pack(fill='x')
         tk.Label(strength,image=self.icons['强度'],compound='left',text='  思考强度',bg=SOFT,fg=INK,font=(FONT,9)).pack(side='left')
-        choices=[name for name,*_ in LEVELS]
+        choices=[LEVELS[i][0] for i in VISIBLE_LEVELS]
         self.level=ttk.Combobox(strength,values=choices,state='readonly',width=10)
-        self.level.current(saved_level())
+        self.level.current(VISIBLE_LEVELS.index(saved_level()))
         self.level.pack(side='left',padx=8)
         self.level.bind('<<ComboboxSelected>>',self.change_level)
         self.progress=tk.StringVar(value=self.budget_text())
@@ -724,8 +726,46 @@ class Window:
             mark=' · 复盘' if r.get('loss_alternative') else ' · 推演' if conflict else ' · 分歧' if flag else ''
             self.rounds.insert('','end',iid=str(i),tags=('diff',) if flag else (),
                                values=(str(r['turn'])+mark,r['final'] or '–',r['actual'] or '未知'))
-        self.rounds.selection_set(str(len(self.rows)-1))
+        focus=next((i for i,r in enumerate(self.rows) if r.get('auto_replay')),len(self.rows)-1)
+        self.rounds.selection_set(str(focus))
+        self.rounds.see(str(focus))
         self.review_turn()
+
+    def review_loss(self):
+        rows=self.events.last_review
+        self.loss_stop.set()
+        token=self.loss_stop=Event()
+        def replay():
+            if SEARCH_PROFILE=='secure':
+                try:
+                    regression_cases.archive(rows,self.events.directory/'loss_cases.jsonl')
+                except OSError:
+                    logging.exception('保存复盘样本失败')
+            return loss_replay.review(rows,token)
+        future=self.replay_pool.submit(replay)
+
+        def complete():
+            if token.is_set() or self.events.last_review is not rows:
+                return
+            if not future.done():
+                self.root.after(150,complete)
+                return
+            try:
+                result=future.result()
+            except Exception:
+                logging.exception('自动复盘失败')
+                return
+            self.events.write('loss_replay',reviewed_deal=self.events.deal-1,estimated=True,**result)
+            best=result['best']
+            if best:
+                for row in rows:
+                    if row['turn']==best['turn']:
+                        row['auto_replay']=best
+                        row['loss_alternative']=best['alternative']
+                        break
+                if not self.events.review and not self.archive.get() and self.route_stop.is_set():
+                    self.refresh_review()
+        self.root.after(150,complete)
 
     def compare_turn(self):
         selection=self.rounds.selection()
@@ -765,7 +805,15 @@ class Window:
         hand,left,right=r['cards']
         lines=[f"地主 {('我','左家','右家')[r['seat']]}    手牌 {hand}",
                f"左家 {left or '过'}    右家 {right or '过'}"]
-        if r.get('loss_alternative'):
+        if r.get('auto_replay'):
+            best=r['auto_replay']
+            note=' · 分歧较大' if best['gap']<=best['margin'] else ''
+            lines.append(f"推测败局 · {best['trials']} 组对照 · 实出 {best['actual']}，可比较 {best['alternative']}（评分差 {best['gap']:+.3f}）{note}")
+            for name,route in zip(('实出路线','替代路线'),best['paths']):
+                text=tempo.description(route)
+                if text:
+                    lines.append(text.replace('模拟续打',name+'模拟',1))
+        elif r.get('loss_alternative'):
             note=' · 推演未定' if r['analysis'].get('reason')=='uncertain' else ''
             lines.append(f"推测败局 · 可对比 {r['loss_alternative']}{note}")
         if r.get('origin'):
@@ -789,14 +837,27 @@ class Window:
         if a:
             label='中断 · 阶段结果' if a.get('event')=='cancel' else a.get('comparison') or '未完成'
             lines.append(f"后台推演    {label}    {a.get('trials') or 0} 组    {a.get('elapsed_ms') or 0} ms")
-            if a.get('cloud_status'):
-                lines.append(cloud_summary(a))
             if a.get('disagreement'):
                 lines.append(f"模型 {r['quick']}  ·  推演 {a['comparison']}  ·  "+('已采纳' if a.get('adopted') else '保留模型'))
+            if a.get('proof_worlds'):
+                lines.append(f"残局验证    覆盖 {a['proof_worlds']} 种分牌，首出 {a['closing']}")
+            if a.get('forced_control'):
+                lines.append('对手报单，过牌会交还牌权')
+            opponents=cooperation.summary(a.get('opponents') or {})
+            if opponents:
+                lines.append('本局接牌    '+opponents)
+            if a.get('criterion')=='partner_handoff':
+                lines.append('协同推演    队友接手或收尾的机会更高')
             if a.get('pass_count'):
                 lines.append(f"分牌参考了 {a['pass_count']} 次过牌")
             if a.get('tactical'):
                 lines.append('送牌或封堵候选    '+a['tactical'])
+            if a.get('resnet_move'):
+                lines.append('ResNet 建议    '+a['resnet_move'])
+            if a.get('continuation') and not r.get('auto_replay'):
+                text=tempo.description(a['continuation'])
+                if text:
+                    lines.append(text)
             if a.get('risks'):
                 names={'big_joker':'大王','rocket':'王炸','bomb':'炸弹','last_pair':'最后一对'}
                 lines.append('推演中对手持牌占比    '+'   '.join(
@@ -805,7 +866,7 @@ class Window:
                 lines.append('获胜分配    '+'   '.join(f"{m} {w}/{a['total']}" for m,w in a['wins']))
             if a.get('means'):
                 lines.append('推演评分    '+'   '.join(f'{m} {v:+.3f}' for m,v in a['means']))
-        paths=r.get('comparison_paths',(a or {}).get('routes'))
+        paths=r.get('comparison_paths',None if r.get('auto_replay') else (a or {}).get('routes'))
         if paths:
             lines.append('模拟路线 · 同一组假设分牌，非实际出牌')
             for first,path in paths:
@@ -874,7 +935,6 @@ class Window:
         self.make_review()
         settings=tk.Frame(self.tabs,bg=BG,padx=10,pady=10)
         self.tabs.add(settings,text='设置')
-        self.make_cloud_settings(settings)
         row=tk.Frame(settings,bg=BG)
         row.pack(fill='x',pady=6)
         tk.Label(row,text='识牌模型',bg=BG,fg=INK).pack(side='left')
@@ -894,139 +954,6 @@ class Window:
         self.model.pack(side='right',padx=4)
         self.model.bind('<<ComboboxSelected>>',self.switch_model)
         self.models=['cards-v6.weights','cards.weights']
-
-    def make_cloud_settings(self,parent):
-        row=tk.Frame(parent,bg=BG)
-        row.pack(fill='x')
-        tk.Label(row,text='云端复核',bg=BG,fg=INK).pack(side='left')
-        self.cloud_provider=ttk.Combobox(row,state='readonly',width=17,
-                                        values=('百炼 · 北京','OpenRouter 免费'))
-        self.cloud_provider.current(0)
-        self.cloud_provider.pack(side='left',padx=6)
-        self.cloud_button=self.button(row,'启用',self.toggle_cloud)
-        self.cloud_status=tk.StringVar(value='仅本地 · DouZero WP')
-        tk.Label(row,textvariable=self.cloud_status,width=1,anchor='w',bg=BG,fg=MUTED,
-                 font=(FONT,9)).pack(side='left',fill='x',expand=True)
-        fields=tk.Frame(parent,bg=BG)
-        fields.pack(fill='x',pady=3)
-        tk.Label(fields,text='API Key',bg=BG,fg=INK).pack(side='left')
-        self.key_input=tk.StringVar()
-        self.space_input=tk.StringVar()
-        self.cloud_key=ttk.Entry(fields,width=10,show='•',exportselection=False,textvariable=self.key_input)
-        self.cloud_key.pack(side='left',fill='x',expand=True,padx=6)
-        tk.Label(fields,text='空间 ID（选填）',bg=BG,fg=INK).pack(side='left')
-        self.cloud_space=ttk.Entry(fields,width=11,textvariable=self.space_input)
-        self.cloud_space.pack(side='right')
-        self.cloud_provider.bind('<<ComboboxSelected>>',self.cloud_provider_changed)
-        test=tk.Frame(parent,bg=BG)
-        test.pack(fill='x')
-        self.test_button=self.button(test,'测试连接',self.test_connection)
-        self.test_note=tk.Label(test,bg=BG,anchor='w',font=(FONT,9),width=1)
-        self.test_note.pack(side='left',fill='x',expand=True)
-        self.test_job=None
-        self.probe_revision=0
-        self.reset_probe()
-        for var in (self.key_input,self.space_input):
-            var.trace_add('write',self.reset_probe)
-
-    def reset_probe(self,*args):
-        self.probe_revision+=1
-        if not self.cloud_config:
-            self.cloud_status.set('仅本地 · DouZero WP')
-        self.test_note.configure(text='测试将调用模型一次，可能计费',fg=MUTED)
-
-    def test_connection(self):
-        if self.test_job is not None:
-            return
-        config=self.cloud_config or self.entered_config()
-        if not config:
-            self.test_note.configure(text=self.cloud_status.get(),fg=WARN)
-            return
-        revision=self.probe_revision
-        self.test_button.configure(state='disabled')
-        self.test_note.configure(text='正在验证模型…',fg=MUTED)
-        self.test_job=self.cloud_pool.submit(cloud_api.probe,config)
-        def poll():
-            if not self.test_job.done():
-                self.root.after(80,poll)
-                return
-            job,self.test_job=self.test_job,None
-            self.test_button.configure(state='normal')
-            if revision!=self.probe_revision:
-                return
-            try:
-                ok,message=job.result()
-            except Exception:
-                ok,message=False,'测试失败，请稍后重试'
-            self.test_note.configure(text=message,fg=theme.PASS if ok else WARN)
-        self.root.after(80,poll)
-
-    def cloud_provider_changed(self,event=None):
-        self.reset_probe()
-        self.cloud_key.delete(0,'end')
-        self.cloud_space.configure(state='normal' if self.cloud_provider.current()==0 else 'disabled')
-        self.cloud_status.set('仅本地')
-
-    def entered_config(self):
-        key=self.cloud_key.get().strip()
-        provider=('bailian','free')[self.cloud_provider.current()]
-        workspace=self.cloud_space.get().strip() if provider=='bailian' else ''
-        if not key or not key.isascii() or not key.isprintable() or ' ' in key:
-            self.cloud_status.set('请核对 Key')
-            return
-        if workspace and (workspace.lower().startswith('sk-') or workspace==key):
-            self.cloud_status.set('空间 ID 无效')
-            return
-        try:
-            cloud_api.endpoint(provider,workspace)
-        except ValueError:
-            self.cloud_status.set('空间 ID 无效')
-            return
-        return provider,workspace,key
-
-    def toggle_cloud(self):
-        if self.cloud_config:
-            self.cloud_config=None
-            self.cancel_search()
-            self.cloud_provider.configure(state='readonly')
-            self.cloud_key.configure(state='normal')
-            self.cloud_provider_changed()
-            self.cloud_button.configure(text='启用')
-            self.root.title(self.root.title().removesuffix(' · 云端复核'))
-            return
-        config=self.entered_config()
-        if not config:
-            return
-        provider=config[0]
-        service='百炼北京 Qwen3.5-Flash' if provider=='bailian' else 'OpenRouter 免费路由及其模型提供方'
-        if not messagebox.askyesno('启用云端复核',
-                f'深度及以上档位会向{service}发送手牌、底牌、出牌记录、座位、余牌张数和合法动作。'
-                '不发送截图。百炼可能按量收费。密钥仅本次运行有效。',parent=self.root):
-            return
-        self.cloud_config=config
-        self.cloud_key.delete(0,'end')
-        for widget in (self.cloud_provider,self.cloud_space,self.cloud_key):
-            widget.configure(state='disabled')
-        self.cloud_button.configure(text='关闭')
-        self.cloud_status.set('已启用')
-        self.root.title(self.root.title()+' · 云端复核')
-
-    def cloud_request(self,plan,budget):
-        info,_,_,sizes,_,_=plan
-        turn=(self.events.deal,self.events.turn)
-        if (not self.cloud_config or not self.live or self.offline or self.trial
-                or self.level.current()<2 or budget<1.5 or self.latest_seconds is None
-                or not self.session.decision or not self.session.decision.get('reliable')
-                or self.session.decision.get('bottom_conflict') or self.session.issue
-                or self.session.gaps or self.session.incomplete or self.cloud_turn==turn
-                or min(sizes)<=2 or len(info.player_hand_cards)+sum(sizes)<=15
-                or (self.cloud_job and not self.cloud_job.done())):
-            return None
-        self.cloud_turn=turn
-        self.cloud_status.set('请求中')
-        self.cloud_job=self.cloud_pool.submit(cloud_api.live_choice,self.cloud_config,
-                cloud_api.live_data(plan,self.session.used_bottom),self.stop,min(3.,budget-.3))
-        return self.cloud_job
 
     def show_model(self,data):
         if data is self.model_snapshot and self.report.cget('state')=='disabled':
@@ -1049,11 +976,27 @@ class Window:
                 line(f"{labels[i]}   {names[p]} · {side}   {data['sizes'][p]} 张",'head' if not i else '')
             if data.get('issue') or not data['reliable']:
                 line(data.get('issue') or '记录不全，张数与余牌为估算','warn')
-            line('模型原始评分','head')
+            if data.get('resnet_move'):
+                line('ResNet 建议    '+data['resnet_move'],'head')
+            elif data.get('resnet_error'):
+                line('ResNet 不可用，沿用 DouZero','warn')
+            if data.get('proof_worlds'):
+                line(f"残局验证    {data['proof_worlds']} 种分牌均可胜 · {data['closing']}",'head')
+            if data.get('forced_control'):
+                line('对手报单，过牌会交还牌权','head')
+            opponents=cooperation.summary(data.get('opponents') or {})
+            if opponents:
+                line('本局接牌    '+opponents)
+            if data.get('continuation'):
+                text=tempo.description(data['continuation'])
+                if text:
+                    line(text)
+            line('DouZero 原始评分','head')
             for move,value in data.get('scores',[])[:5]:
                 line(f'{value:+.4f}    {move}')
             if not data.get('scores'):
-                line('可直接出完' if data['reason']=='finish' else '无可压牌型')
+                line({'finish':'可直接出完','partner_finish':'队友剩一张，可直接接手走完'}
+                     .get(data['reason'],'无可压牌型'))
             if data.get('mode')=='enumerate':
                 line(f"分牌覆盖   {data['covered']}/{data['possible']}   合并后 {data['trials']} 组")
             reason={'incomplete':'未遍历完，保留初评','few_samples':'样本不足，保留初评',
@@ -1063,9 +1006,7 @@ class Window:
                 line('推演有分歧 · '+('已更新主建议' if data.get('adopted') else '保留模型建议'),'head')
             elif reason:
                 line(reason,'head')
-            if data.get('cloud_status'):
-                line(cloud_summary(data),'head')
-            if data.get('comparison') and data.get('reason')!='cloud_verified':
+            if data.get('comparison'):
                 line(('推演均分最高   ' if data.get('means') else '残局参考   ')+data['comparison'],'head')
             if data.get('preview'):
                 p=data['preview']
@@ -1105,8 +1046,7 @@ class Window:
 
     def collection_changed(self):
         self.collector.previous=None
-        self.root.title('出牌助手 V9.0'+(' · 本地采集中' if self.collect.get() else '')+
-                        (' · 云端复核' if self.cloud_config else ''))
+        self.root.title(APP_TITLE+(' · 本地采集中' if self.collect.get() else ''))
 
     def switch_model(self,event=None):
         self.pending_model=self.models[self.model.current()]
@@ -1196,25 +1136,24 @@ class Window:
         if self.live:
             self.toggle()
 
+    def selected_level(self):
+        return VISIBLE_LEVELS[self.level.current()]
+
     def budget_text(self):
-        seconds=LEVELS[self.level.current()][1]
-        return f'最多 {seconds:g} 秒' if seconds else '仅快答'
+        return f'最多 {LEVELS[self.selected_level()][1]:g} 秒'
 
     def shutdown(self,event):
         if event.widget is self.root:
             self.route_stop.set()
+            self.loss_stop.set()
             self.save_window()
             self.events.close()
             self.stop.set()
             self.analysis.shutdown(wait=False,cancel_futures=True)
-            self.cloud_config=None
-            self.cloud_pool.shutdown(wait=False,cancel_futures=True)
             self.replay_pool.shutdown(wait=False,cancel_futures=True)
 
     def cancel_search(self):
         self.stop.set()
-        if self.cloud_config and self.cloud_status.get()=='请求中':
-            self.cloud_status.set('已启用')
         if self.search:
             if self.live:
                 self.events.write('cancel',frame=self.active_key[0],elapsed_ms=self.search_ms(),
@@ -1230,7 +1169,7 @@ class Window:
         self.cancel_search()
         try:
             LEVEL_FILE.parent.mkdir(parents=True,exist_ok=True)
-            LEVEL_FILE.write_text(str(self.level.current()),encoding='ascii')
+            LEVEL_FILE.write_text(str(self.selected_level()),encoding='ascii')
         except OSError:
             self.progress.set('仅本次生效')
         if self.live:
@@ -1241,14 +1180,14 @@ class Window:
     def refine(self,frame,bar,remaining,message,seconds=None):
         self.latest_seconds=seconds
         plan=self.session.plan
-        level=self.level.current()
+        level=self.selected_level()
         if frame[2]!='play' or not message.startswith(('出 ','建议过牌')):
             if self.active_key:
                 self.cancel_search()
             else:
                 self.progress.set(self.budget_text())
             return message
-        if not level or not plan or not remaining or not bar:
+        if not plan or not remaining or not bar:
             if self.active_key:
                 self.cancel_search()
             if not bar:
@@ -1292,10 +1231,8 @@ class Window:
                 self.events.write('search_start',frame=frame,level=level,budget=budget,
                                   seconds=seconds,quick=message)
             options={'pool':self.workers} if self.workers else {}
-            cloud=self.cloud_request(plan[0],budget)
-            if cloud is not None:
-                options['cloud']=cloud
-                self.search_trace['cloud_status']='未及时返回'
+            if SEARCH_PROFILE!='classic':
+                options['profile']=SEARCH_PROFILE
             self.search=self.analysis.submit(deepen,plan[0],level,self.stop,self.search_trace,budget,**options)
             self.progress.set(f'初评 · 最多 {budget:g} 秒')
             self.root.after(40,self.check_search,self.stop)
@@ -1331,18 +1268,15 @@ class Window:
         try:
             move,note=self.search.result()
             means=self.search_trace.get('means')
-            comparison=display_move(max(means,key=lambda item:item[1])[0] if means else move)
+            comparison=display_move(self.search_trace.get('selected') or
+                                    (max(means,key=lambda item:item[1])[0] if means else move))
             data=self.search_trace
             reason=data.get('reason')
-            if reason=='cloud_verified':
-                comparison=display_move(move)
-            if self.cloud_config and data.get('cloud_status'):
-                self.cloud_status.set('已复核' if data.get('cloud_move') else data['cloud_status'])
             different=display_move(move)!=self.session.message
             data['disagreement']=comparison!=self.session.message and reason in (
-                'improved','endgame','forced_finish','uncertain','cloud_verified')
+                'improved','endgame','forced_finish','uncertain')
             enough_time=not self.live or (self.latest_seconds is not None and self.latest_seconds>=4)
-            changed=bool(different and reason in ('improved','endgame','forced_finish','cloud_verified') and enough_time and
+            changed=bool(different and reason in ('improved','endgame','forced_finish') and enough_time and
                          self.session.decision and self.session.decision.get('reliable') and
                          not self.session.gaps and not self.session.incomplete and
                          self.session.previous==self.active_key[0])
@@ -1351,6 +1285,8 @@ class Window:
             self.result.set(self.final_move)
             if self.session.decision:
                 self.completed_report=dict(self.session.decision,comparison=comparison,**self.search_trace)
+                if different and not changed:
+                    self.completed_report.pop('continuation',None)
                 self.show_model(self.completed_report)
             status='推演已更新' if changed else '推演有分歧' if data['disagreement'] else note
             if reason=='few_samples':
@@ -1702,13 +1638,14 @@ class Window:
         started=perf_counter()
         quick=self.session.update(frame,remaining=confirmed,instant=True,trace=trace)
         if self.live and 'reason' in trace:
-            trace['decision_mode']='assisted' if self.level.current() else 'model'
+            trace['decision_mode']='assisted'
             trace['quick_ms']=round((perf_counter()-started)*1000)
             trace['history']=[[show(m) for m in turn] for turn in self.session.history]
             trace['used_cards']=[show(m) for m in self.session.last]
             trace['used_counts']=self.session.analysis_counts
             trace['sources']=confirmed
             trace['model_version']='DouZero WP'
+            self.loss_stop.set()
             self.events.begin(trace,quick,seat)
             if self.detail and self.tabs.index('current')==2:
                 self.refresh_review()
@@ -1742,10 +1679,12 @@ class Window:
                               progress=self.progress.get(),
                               gaps=self.session.gaps,incomplete=self.session.incomplete,
                               clock_read=clock_read,clock_used=seconds,
-                              level=self.level.current(),quick=quick,result=message,
+                              level=self.selected_level(),quick=quick,result=message,
                               searching=self.search is not None,**trace)
             if prior_seat>=0 and self.session.seat<0:
-                self.events.reset('settled' if state=='settled' else 'table_lost')
+                outcome=self.events.reset('settled' if state=='settled' else 'table_lost')
+                if outcome and outcome.get('result')=='loss' and SEARCH_PROFILE in ('tempo','team','secure'):
+                    self.review_loss()
                 self.activate_model()
                 self.refresh_review()
         self.finish_search()
@@ -1828,22 +1767,25 @@ def main():
 
 
 if __name__=='__main__':
-    import sys
-    if sys.argv[1:]==['--check-search']:
+    if '--check-search' in sys.argv:
+        if SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure'):
+            bidding.coefficients()
+        # Exercise the packaged Darknet reader as well as the policy models.
+        for model in ('cards-v6.weights','cards.weights'):
+            jj_recognition.active_model=model
+            jj_recognition.yolo_detect(np.zeros((300,1400,3),np.uint8))
         plans=[]
         suggest(cards('2AAQQJJ843'),[12],[10],0,
                 bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2),remaining=(10,10),plan=plans)
         workers=start_workers()
         try:
             report={}
-            deepen(plans[0],4,Event(),report,3.,pool=workers)
-            sys.exit(0 if workers and report.get('trials',0)>=24 else 1)
+            deepen(plans[0],4,Event(),report,3.,pool=workers,profile=SEARCH_PROFILE)
+            if 'resnet_error' in report or (SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure') and not report.get('dual_trials')):
+                sys.exit(1)
+            sys.exit(0 if workers and report.get('trials',0)>=24 and report.get('resnet_move') else 1)
         finally:
             if workers:
                 workers.shutdown(cancel_futures=True)
-    if sys.argv[1:]==['--check-bailian']:
-        # A dummy token must reach the authentication service without a paid call.
-        _,note=cloud_api.probe(('bailian','','invalid'))
-        sys.exit(0 if note.startswith('HTTP 401 ') else 1)
     main()
 
