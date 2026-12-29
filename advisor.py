@@ -186,7 +186,11 @@ class Advisor:
             if self.previous!=frame:
                 self.previous=frame
                 return '识别中'
-            score=bid_score(cards(hand),int(state[-1]))
+            try:
+                score=bid_score(cards(hand),int(state[-1]))
+            except ValueError:
+                self.previous=None
+                return '请核对叫分手牌'
             return f'建议叫 {score} 分' if score else '建议不叫'
         if state=='settled':
             if self.seat>=0:
@@ -511,10 +515,14 @@ class Window:
 
     def result_color(self,*args):
         msg=self.result.get()
-        color=(theme.PASS if msg=='建议过牌' else MUTED if msg=='要不起' else
+        color=(theme.PASS if msg in ('建议过牌','建议不叫') else MUTED if msg=='要不起' else
                WARN if any(t in msg for t in ('核对','遮挡','失败','确认','托管','放大')) else ACCENT)
         title=msg
-        if msg.startswith('出 '):
+        if msg=='建议不叫':
+            title='建议不叫地主'
+        elif msg.startswith('建议叫 '):
+            title='建议叫地主 · '+msg[4:]
+        elif msg.startswith('出 '):
             move=msg[2:].split()
             if len(move)==1:
                 title='出单 '+move[0]
