@@ -214,7 +214,17 @@ def ordered_actions(hand,target):
     return tuple(map(tuple,env.get_legal_card_play_actions()))
 
 
-def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False):
+BLEND_MODEL='FPDou + DouZero WP'
+
+
+def blended_scores(info, bottom=None):
+    # Both WP models predict signed outcomes. Bound the unconstrained DouZero
+    # regression so outliers cannot dominate the FPDou probability.
+    wp=scores(info.player_position,get_obs(info))
+    return (fpdou_policy.scores(info,bottom)+np.clip(wp,-1,1))*.5
+
+
+def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False, blend=False):
     # Clockwise play: self, right, left. A visible left play takes precedence.
     if not 1<=len(hand)<=20 or Counter(hand+left+right)-DECK:
         raise ValueError('请核对张数和重复牌')
@@ -297,7 +307,8 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
                     trace.update(reason='partner_finish',
                                  legal_moves=[show(m) or '不出' for m in info.legal_actions])
                 return '不出' if passing else show(feed)
-    values=fpdou_policy.scores(info, sorted(known.elements()))
+    scorer=blended_scores if blend else fpdou_policy.scores
+    values=scorer(info, sorted(known.elements()))
     idx = int(np.argmax(values))
     moves=info.legal_actions
     if len(info.last_move)==1 and len(moves[idx])<=1:
@@ -676,7 +687,7 @@ def replay_plan(row):
     history=[tuple(map(cards,turn)) for turn in row['history']]
     bar,sizes=row['used_counts']
     suggest(hand,left,right,row['seat'],history,tuple(bar),tuple(sizes),
-            plan=plan,bottom=cards(row.get('bottom') or ''))
+            plan=plan,bottom=cards(row.get('bottom') or ''),blend=row.get('model_version')==BLEND_MODEL)
     return plan[0] if plan else None
 
 

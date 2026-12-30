@@ -27,7 +27,7 @@ import numpy as np
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from engine import cards, suggest, get_move_type, show, bid_score, HistoryConflict, LEVELS, deepen
-from engine import compare_routes, start_workers, ordered_actions, DECK
+from engine import compare_routes, start_workers, ordered_actions, DECK, BLEND_MODEL
 import tempo
 import cooperation
 import loss_replay
@@ -48,7 +48,9 @@ from samples import Collector
 from review import Review, pending
 from train_jj import retrain
 
-APP_TITLE=f'出牌助手 V{VERSION} · FPDou'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
+BLEND_WP='--blend-wp' in sys.argv
+MODEL_NAME=BLEND_MODEL if BLEND_WP else 'FPDou WP'
+APP_TITLE=f'出牌助手 V{VERSION} · {MODEL_NAME}'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
 
 
 def inspect_table(image=None):
@@ -410,7 +412,7 @@ class Advisor:
         else:
             try:
                 move=suggest(h,l,r,seat,self.history,bar,remaining,
-                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom,
+                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom,blend=BLEND_WP,
                              secure=SEARCH_PROFILE in ('classic','secure') and not self.gaps and not self.incomplete)
                 message=display_move(move)
             except HistoryConflict:
@@ -1191,7 +1193,7 @@ class Window:
             if data.get('resnet_move'):
                 line('ResNet 建议    '+data['resnet_move'],'head')
             elif data.get('resnet_error'):
-                line('ResNet 不可用，沿用 FPDou','warn')
+                line('ResNet 不可用，沿用模型建议','warn')
             if 'check_trials' in data:
                 label='复核不足' if data['check_trials']<24 else f"候选净胜 {data['check_net']:+d} 局"
                 line(f"换策略复核    {data['check_trials']} 组 · {label}")
@@ -1206,7 +1208,7 @@ class Window:
                 text=tempo.description(data['continuation'])
                 if text:
                     line(text)
-            line('FPDou 原始评分','head')
+            line(MODEL_NAME+' 评分','head')
             for move,value in data.get('scores',[])[:5]:
                 line(f'{value:+.4f}    {move}')
             if not data.get('scores'):
@@ -1590,7 +1592,7 @@ class Window:
             if len(hand)>(17 if self.role.current()>0 else 20):
                 raise ValueError('手牌张数过多')
             trace={}
-            move=suggest(hand,left,right,self.role.current(),plan=[],trace=trace)
+            move=suggest(hand,left,right,self.role.current(),plan=[],trace=trace,blend=BLEND_WP)
             self.show_model(trace)
             self.result.set(move if move in ('不出','要不起') else '出 '+move)
             self.status.set('手动试算')
@@ -1906,7 +1908,7 @@ class Window:
             trace['used_cards']=[show(m) for m in self.session.last]
             trace['used_counts']=self.session.analysis_counts
             trace['sources']=confirmed
-            trace['model_version']='FPDou WP'
+            trace['model_version']=MODEL_NAME
             self.loss_stop.set()
             self.events.begin(trace,quick,seat)
             if self.detail and self.tabs.index('current')==2:
@@ -2074,7 +2076,7 @@ if __name__=='__main__':
             jj_recognition.yolo_detect(np.zeros((300,1400,3),np.uint8))
         plans=[]
         suggest(cards('2AAQQJJ843'),[12],[10],0,
-                bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2),remaining=(10,10),plan=plans)
+                bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2),remaining=(10,10),plan=plans,blend=BLEND_WP)
         workers=start_workers()
         try:
             report={}

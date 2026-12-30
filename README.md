@@ -4,6 +4,8 @@
 
 本分支桌面版默认用 FPDou WP 对出牌候选评分，保留原叫分策略、ResNet 复核、DouZero WP 模拟和残局求解。运行 `python verify_fpdou.py` 检查三个角色，运行 `python benchmark.py 30 paired 101500 --profiles wp fpdou` 对照独立模型。
 
+双击 dist/JJAdvisor-v10.15-blend.cmd 或运行 python advisor.py --blend-wp 试用融合评分。直接启动 EXE 仍用 FPDou WP。融合模式将 DouZero WP 分数限制到 [-1, 1]，与 FPDou 的胜负期望取平均，再沿用原推演流程。两种模式均只展示最终建议。独立模型可用 --profiles fpdou blend wp 对照，带推演用 --profiles classic blend-classic。
+
 权重来自 [AtaraxosAI 评测脚本](https://github.com/AtaraxosAI/doudizhu/blob/HEAD/scripts/install-fpdou.sh) 引用的 [FPDou 压缩包](https://drive.google.com/file/d/12NyPl7aOivItoPMnNei2A-F0KMHVsa-U/view)，附带 Apache-2.0 许可，见 `data/FPDOU-LICENSE.txt`。将包内 `checkpoints/final/*_weights.ckpt` 放入 `build/` 后可用 `export_fpdou.py` 校验哈希、导出 ONNX 并比对输出（构建使用 torch 2.8、onnx 1.18、onnxruntime）。`fpdou_policy.py` 只编码公开信息，省略训练用的全信息输入。
 
 工具只读取画面、不模拟点击、不修改游戏进程，也不注入任何游戏内存。
@@ -204,7 +206,7 @@ python -m pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging win
 pyinstaller JJAdvisor-v10.15.spec
 ```
 
-产物为 `dist\JJAdvisor-v10.15-FPDou-final.exe`，内置模型、ONNX Runtime、OpenVINO GPU 运行库与许可文件，目标机器无需 Python 环境。`--check-ocr` 检查本机中文 OCR 能否执行。`--check-search` 自检两套识牌权重和出牌推演，退出码 0 表示通过。`--check-gpu` 独立检查硬件适配，0 表示两条路径均可用，1 表示识牌使用 CPU，2 表示至少一个角色未启用 GPU，3 表示两项同时出现。CPU 回退不影响正常启动。
+产物为 `dist\JJAdvisor-v10.15-FPDou-test.exe`，内置模型、ONNX Runtime、OpenVINO GPU 运行库与许可文件，目标机器无需 Python 环境。`--check-ocr` 检查本机中文 OCR 能否执行。`--check-search` 自检两套识牌权重和出牌推演，退出码 0 表示通过。`--check-gpu` 独立检查硬件适配，0 表示两条路径均可用，1 表示识牌使用 CPU，2 表示至少一个角色未启用 GPU，3 表示两项同时出现。CPU 回退不影响正常启动。
 
 ## 目录结构
 

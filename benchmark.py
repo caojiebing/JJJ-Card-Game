@@ -75,6 +75,9 @@ def play(seed):
 
 
 def simulate(seed,profile,cap,seconds,level=2):
+    blend=profile=='blend-classic'
+    if blend:
+        profile='classic'
     from threading import Event
     from time import perf_counter
     seat=seed%3
@@ -94,9 +97,10 @@ def simulate(seed,profile,cap,seconds,level=2):
             move=moves[0]
         elif role!=e.ROLES[seat] or profile=='wp':
             move=moves[int(e.np.argmax(e.scores(role,e.get_obs(info))))]
-        elif profile=='fpdou':
+        elif profile in ('fpdou','blend'):
             start=perf_counter()
-            move=moves[int(e.np.argmax(e.fpdou_policy.scores(info)))]
+            scorer=e.blended_scores if profile=='blend' else e.fpdou_policy.scores
+            move=moves[int(e.np.argmax(scorer(info)))]
             times.append(perf_counter()-start)
         elif profile=='resnet-only':
             start=perf_counter()
@@ -112,7 +116,7 @@ def simulate(seed,profile,cap,seconds,level=2):
             sizes=tuple(info.num_cards_left_dict[e.ROLES[i]] for i in (seat-1,(seat+1)%3))
             plans=[]
             answer=e.suggest(info.player_hand_cards,left,right,seat,hist,bar,sizes,
-                             bottom=bottom,plan=plans,secure=profile in ('classic','secure','legacy1013','legacy1014'))
+                             bottom=bottom,plan=plans,blend=blend,secure=profile in ('classic','secure','legacy1013','legacy1014'))
             if plans and profile!='fast':
                 report={}
                 searches+=1
@@ -164,7 +168,7 @@ def evaluate():
     parser.add_argument('count',type=int)
     parser.add_argument('mode',choices=['deep','resnet','paired'])
     parser.add_argument('seed',type=int,nargs='?',default=0)
-    parser.add_argument('--profiles',nargs='+',choices=['wp','fpdou','resnet-only','fast','classic','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
+    parser.add_argument('--profiles',nargs='+',choices=['wp','fpdou','blend','blend-classic','resnet-only','fast','classic','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--level',type=int,choices=(1,2,4),default=2)
     parser.add_argument('--cap',type=int)

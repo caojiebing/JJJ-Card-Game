@@ -1,5 +1,6 @@
 """Exercise FPDou encoding, batched inference and the desktop suggestion path."""
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -33,7 +34,19 @@ def check():
     answer = engine.suggest(hand, [], [], 0, bottom=[3, 4, 5], trace=trace)
     assert tuple(engine.cards(answer)) in engine.ordered_actions(tuple(hand), ())
     assert len(trace['all_scores']) > 64
-    print('FPDou OK', answer, len(trace['all_scores']))
+    for seat in range(3):
+        plans = []
+        trace = {}
+        with patch.object(engine, 'scores', wraps=engine.scores) as wp:
+            engine.suggest(engine.cards('2AAQQJJ843'), [12], [10], seat,
+                           bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2), remaining=(10,10),
+                           plan=plans, trace=trace, blend=True)
+            wp.assert_called_once()
+        info, _, _, _, _, values = plans[0]
+        raw = engine.scores(info.player_position, engine.get_obs(info))
+        np.testing.assert_allclose(values, (fp.scores(info) + np.clip(raw, -1, 1)) / 2)
+        assert np.all(np.abs(values) <= 1)
+    print('FPDou OK', answer, 'blend OK for all seats')
 
 
 if __name__ == '__main__':

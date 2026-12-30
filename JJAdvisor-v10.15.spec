@@ -63,7 +63,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='JJAdvisor-v10.15-FPDou-final',
+    name='JJAdvisor-v10.15-FPDou-test',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -77,3 +77,6 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
 )
+
+Path(DISTPATH, 'JJAdvisor-v10.15-blend.cmd').write_text(
+    '@echo off\nstart "" "%~dp0JJAdvisor-v10.15-FPDou-test.exe" --blend-wp\n', encoding='ascii')
