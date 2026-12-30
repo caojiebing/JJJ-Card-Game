@@ -7,9 +7,13 @@ import tkinter as tk
 import json
 
 import advisor
+import engine
 from engine import cards
 
 
+# Replay this historical WP/ResNet disagreement in both live and review paths.
+@patch.object(engine.fpdou_policy,'scores',
+              lambda info,bottom: engine.scores(info.player_position,engine.get_obs(info)))
 def check():
     with TemporaryDirectory() as tmp,patch('advisor.SAMPLE_DIR',Path(tmp)/'s'),patch('advisor.Window.scan'):
         root=tk.Tk()
@@ -45,7 +49,7 @@ def check():
             assert app.shown_trials>=2
             with patch.object(app,'search_ms',return_value=500):
                 repeat(before)
-            assert app.model_snapshot is None and app.result.get()=='初评 · 出 3 5 5 5'
+            assert app.model_snapshot is None and app.result.get()=='思考中'
             assert not app.events.pending['suggestions']
             token=app.stop
             recover(16)

@@ -94,6 +94,10 @@ def simulate(seed,profile,cap,seconds,level=2):
             move=moves[0]
         elif role!=e.ROLES[seat] or profile=='wp':
             move=moves[int(e.np.argmax(e.scores(role,e.get_obs(info))))]
+        elif profile=='fpdou':
+            start=perf_counter()
+            move=moves[int(e.np.argmax(e.fpdou_policy.scores(info)))]
+            times.append(perf_counter()-start)
         elif profile=='resnet-only':
             start=perf_counter()
             move=moves[e.resnet_policy.propose(info)]
@@ -136,6 +140,7 @@ def pair(args):
 def checkpoint(path,profiles,cap,seconds,level=2):
     # Never mix results from different strategies, weights or budgets.
     files=[Path(__file__),Path(e.secure_finish.__file__),Path(e.cooperation.__file__),Path(e.tempo.__file__),Path(e.hand_plan.__file__),Path(e.control.__file__),Path(e.__file__),Path(e.resnet_policy.__file__),
+           Path(e.fpdou_policy.__file__),*sorted(e.DATA.glob('fpdou_*.onnx')),
            Path(e.evaluate.__code__.co_filename),*sorted(e.DATA.glob('resnet_*.onnx')),
            *(e.DATA/(role+'.npz') for role in e.ROLES)]
     signature=[profiles,cap,seconds,level,[sha256(f.read_bytes()).hexdigest() for f in files]]
@@ -159,7 +164,7 @@ def evaluate():
     parser.add_argument('count',type=int)
     parser.add_argument('mode',choices=['deep','resnet','paired'])
     parser.add_argument('seed',type=int,nargs='?',default=0)
-    parser.add_argument('--profiles',nargs='+',choices=['wp','resnet-only','fast','classic','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
+    parser.add_argument('--profiles',nargs='+',choices=['wp','fpdou','resnet-only','fast','classic','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--level',type=int,choices=(1,2,4),default=2)
     parser.add_argument('--cap',type=int)

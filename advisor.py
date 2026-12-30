@@ -41,13 +41,14 @@ from counter import LocalCounter, LABELS, read_seats, read_seat_digits
 from jj_recognition import recognize
 import jj_recognition
 import resnet_policy
+import fpdou_policy
 from table_image import prepare_table, sidebar_end
 from samples import ROOT as SAMPLE_DIR
 from samples import Collector
 from review import Review, pending
 from train_jj import retrain
 
-APP_TITLE=f'出牌助手 V{VERSION}'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
+APP_TITLE=f'出牌助手 V{VERSION} · FPDou'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
 
 
 def inspect_table(image=None):
@@ -1190,7 +1191,7 @@ class Window:
             if data.get('resnet_move'):
                 line('ResNet 建议    '+data['resnet_move'],'head')
             elif data.get('resnet_error'):
-                line('ResNet 不可用，沿用 DouZero','warn')
+                line('ResNet 不可用，沿用 FPDou','warn')
             if 'check_trials' in data:
                 label='复核不足' if data['check_trials']<24 else f"候选净胜 {data['check_net']:+d} 局"
                 line(f"换策略复核    {data['check_trials']} 组 · {label}")
@@ -1205,7 +1206,7 @@ class Window:
                 text=tempo.description(data['continuation'])
                 if text:
                     line(text)
-            line('DouZero 原始评分','head')
+            line('FPDou 原始评分','head')
             for move,value in data.get('scores',[])[:5]:
                 line(f'{value:+.4f}    {move}')
             if not data.get('scores'):
@@ -1468,13 +1469,7 @@ class Window:
             self.show_model(None)
             self.progress.set(f'最多 {budget:g} 秒')
             self.root.after(40,self.check_search,self.stop)
-        if (not self.final_move and self.live and self.search and self.search_ms()>=450
-                and self.session.previous==frame and (self.session.decision or {}).get('reliable')
-                and not self.session.gaps and not self.session.incomplete):
-            if 'preview_ms' not in self.search_trace:
-                self.search_trace['preview_ms']=self.search_ms()
-                self.events.write('preview',quick=message,elapsed_ms=self.search_trace['preview_ms'])
-            return '初评 · '+message
+        # A player may act on the first visible move. Publish only the locked result.
         return self.final_move or '思考中'
 
     def check_search(self,token):
@@ -1911,7 +1906,7 @@ class Window:
             trace['used_cards']=[show(m) for m in self.session.last]
             trace['used_counts']=self.session.analysis_counts
             trace['sources']=confirmed
-            trace['model_version']='DouZero WP'
+            trace['model_version']='FPDou WP'
             self.loss_stop.set()
             self.events.begin(trace,quick,seat)
             if self.detail and self.tabs.index('current')==2:
@@ -2035,6 +2030,7 @@ def warm_policy(stop):
         for role in resnet_policy.ORDER:
             if stop.is_set():
                 return
+            fpdou_policy.session(role)
             resnet_policy.session(role)
         resnet_policy.prepare_gpu(stop)
     except (Exception,SystemExit):

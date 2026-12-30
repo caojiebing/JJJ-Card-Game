@@ -15,6 +15,7 @@ from douzero.env.env import get_obs, _cards2array
 from douzero.env.move_detector import get_move_type
 from endgame import allocations, evaluate, legal, remove
 import resnet_policy
+import fpdou_policy
 import control
 import hand_plan
 import tempo
@@ -296,7 +297,7 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
                     trace.update(reason='partner_finish',
                                  legal_moves=[show(m) or '不出' for m in info.legal_actions])
                 return '不出' if passing else show(feed)
-    values=scores(role,get_obs(info))
+    values=fpdou_policy.scores(info, sorted(known.elements()))
     idx = int(np.argmax(values))
     moves=info.legal_actions
     if len(info.last_move)==1 and len(moves[idx])<=1:

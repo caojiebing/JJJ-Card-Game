@@ -119,6 +119,9 @@ def policy():
         assert engine.confirm_change(*args)==(24,-24)
     with patch.object(engine,'rollout',side_effect=engine.PolicyUnavailable):
         assert engine.confirm_change(*args)==(0,0)
+    # Keep the mocked winner in the shortlist regardless of the initial model.
+    values=values.copy()
+    values[info.legal_actions.index([8,8])]=values[base]-.001
     # The WP rollout favours the pair. Alternate replies reverse the lead.
     def opposite(info,seat,move,*args,**kw):
         return (1 if move==[8,8] else -1)*(-1 if kw.get('second') else 1)

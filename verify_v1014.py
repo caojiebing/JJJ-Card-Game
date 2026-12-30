@@ -81,12 +81,15 @@ def verify():
             with patch.object(app,'search_ms',return_value=510):
                 for _ in range(4):
                     app.apply(frame,remaining=(4,None),bottom='J74')
-                assert app.result.get()=='初评 · 出 5',app.result.get()
+                assert app.result.get()=='思考中',app.result.get()
+                assert 'preview_ms' not in app.search_trace
                 assert not app.events.pending['suggestions']
                 ready.set()
                 app.search.result(timeout=4)
                 app.apply(frame,remaining=(4,None),bottom='J74')
                 assert app.result.get()=='出 5 5' and app.search_trace['adopted']
+                app.apply(frame,remaining=(4,None),bottom='J74',seconds=3)
+                assert app.result.get()=='出 5 5' and app.search is None
                 assert len(app.events.pending['suggestions'])==1
         finally:
             ready.set()

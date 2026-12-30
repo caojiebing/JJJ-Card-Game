@@ -63,7 +63,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='JJAdvisor-v10.15',
+    name='JJAdvisor-v10.15-FPDou-final',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
