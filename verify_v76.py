@@ -27,7 +27,7 @@ def check():
             app.session.history=[tuple(map(cards,row)) for row in
                                  [('7','8','Q'),('K','','A'),('X','','D')]]
             repeat(before)
-            assert app.result.get()=='出 3 5 5 5'
+            assert app.result.get()=='思考中'
         def recover(n,age=1.4):
             app.hold_table()
             app.suspended-=age
@@ -43,8 +43,10 @@ def check():
                 root.update()
                 sleep(.01)
             assert app.shown_trials>=2
-            repeat(before)
-            assert app.model_snapshot['preview'] and app.result.get()=='出 3 5 5 5'
+            with patch.object(app,'search_ms',return_value=500):
+                repeat(before)
+            assert app.model_snapshot is None and app.result.get()=='初评 · 出 3 5 5 5'
+            assert not app.events.pending['suggestions']
             token=app.stop
             recover(16)
             assert token.is_set() and app.session.history[-1][2]==[6]

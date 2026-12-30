@@ -74,7 +74,7 @@ def play(seed):
     return seat,game(False),game(True)
 
 
-def simulate(seed,profile,cap,seconds):
+def simulate(seed,profile,cap,seconds,level=2):
     from threading import Event
     from time import perf_counter
     seat=seed%3
@@ -94,6 +94,10 @@ def simulate(seed,profile,cap,seconds):
             move=moves[0]
         elif role!=e.ROLES[seat] or profile=='wp':
             move=moves[int(e.np.argmax(e.scores(role,e.get_obs(info))))]
+        elif profile=='resnet-only':
+            start=perf_counter()
+            move=moves[e.resnet_policy.propose(info)]
+            times.append(perf_counter()-start)
         else:
             start=perf_counter()
             seq=[[],[]]+info.card_play_action_seq
@@ -104,11 +108,11 @@ def simulate(seed,profile,cap,seconds):
             sizes=tuple(info.num_cards_left_dict[e.ROLES[i]] for i in (seat-1,(seat+1)%3))
             plans=[]
             answer=e.suggest(info.player_hand_cards,left,right,seat,hist,bar,sizes,
-                             bottom=bottom,plan=plans,secure=profile=='secure')
+                             bottom=bottom,plan=plans,secure=profile in ('classic','secure','legacy1013','legacy1014'))
             if plans and profile!='fast':
                 report={}
                 searches+=1
-                answer,_=e.deepen(plans[0],2,Event(),report,seconds,profile=profile,sample_cap=cap)
+                answer,_=e.deepen(plans[0],level,Event(),report,seconds,profile=profile,sample_cap=cap)
                 insufficient+=report.get('mode')=='sample' and report['trials']<24
                 errors+='resnet_error' in report
             elapsed=perf_counter()-start
@@ -125,16 +129,16 @@ def simulate(seed,profile,cap,seconds):
 
 
 def pair(args):
-    seed,profiles,cap,seconds=args
-    return seed,[simulate(seed,p,cap,seconds) for p in profiles]
+    seed,profiles,*settings=args
+    return seed,[simulate(seed,p,*settings) for p in profiles]
 
 
-def checkpoint(path,profiles,cap,seconds):
+def checkpoint(path,profiles,cap,seconds,level=2):
     # Never mix results from different strategies, weights or budgets.
     files=[Path(__file__),Path(e.secure_finish.__file__),Path(e.cooperation.__file__),Path(e.tempo.__file__),Path(e.hand_plan.__file__),Path(e.control.__file__),Path(e.__file__),Path(e.resnet_policy.__file__),
            Path(e.evaluate.__code__.co_filename),*sorted(e.DATA.glob('resnet_*.onnx')),
            *(e.DATA/(role+'.npz') for role in e.ROLES)]
-    signature=[profiles,cap,seconds,[sha256(f.read_bytes()).hexdigest() for f in files]]
+    signature=[profiles,cap,seconds,level,[sha256(f.read_bytes()).hexdigest() for f in files]]
     path.parent.mkdir(parents=True,exist_ok=True)
     if not path.exists():
         with path.open('x') as out:
@@ -155,20 +159,26 @@ def evaluate():
     parser.add_argument('count',type=int)
     parser.add_argument('mode',choices=['deep','resnet','paired'])
     parser.add_argument('seed',type=int,nargs='?',default=0)
-    parser.add_argument('--profiles',nargs='+',choices=['wp','fast','classic','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
+    parser.add_argument('--profiles',nargs='+',choices=['wp','resnet-only','fast','classic','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
     parser.add_argument('--workers',type=int,default=4)
-    parser.add_argument('--cap',type=int,default=320)
-    parser.add_argument('--seconds',type=float,default=2.6)
+    parser.add_argument('--level',type=int,choices=(1,2,4),default=2)
+    parser.add_argument('--cap',type=int)
+    parser.add_argument('--seconds',type=float)
     parser.add_argument('--resume',type=Path)
     a=parser.parse_args()
-    if a.count<1 or not 24<=a.cap<=320 or not 0<a.seconds<=2.6:
-        parser.error('count >= 1, 24 <= cap <= 320, 0 < seconds <= 2.6')
+    _,budget,_,_,limit=e.LEVELS[a.level]
+    if a.cap is None:
+        a.cap=limit
+    if a.seconds is None:
+        a.seconds=budget
+    if a.count<1 or not 24<=a.cap<=limit or not 0<a.seconds<=budget:
+        parser.error(f'count >= 1, 24 <= cap <= {limit}, 0 < seconds <= {budget}')
     profiles=a.profiles or dict(deep=['fast','classic'],resnet=['classic','dual'],
                                 paired=['classic','combined'])[a.mode]
     print(vars(a),profiles,flush=True)
     seeds=range(a.seed,a.seed+a.count)
-    done=checkpoint(a.resume,profiles,a.cap,a.seconds) if a.resume else {}
-    tasks=((seed,profiles,a.cap,a.seconds) for seed in seeds if seed not in done)
+    done=checkpoint(a.resume,profiles,a.cap,a.seconds,a.level) if a.resume else {}
+    tasks=((seed,profiles,a.cap,a.seconds,a.level) for seed in seeds if seed not in done)
     with ProcessPoolExecutor(a.workers,initializer=e._warm_models) as pool:
         for seed,results in pool.map(pair,tasks):
             if a.resume:

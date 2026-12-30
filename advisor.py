@@ -10,7 +10,6 @@ if __name__=='__main__':
     freeze_support()
 
 SEARCH_PROFILE='secure' if '--experimental-search' in sys.argv else 'classic'
-APP_TITLE='出牌助手 V10.6'+(' · 实验推演' if SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure') else '')
 
 import tkinter as tk
 import advisor_theme as theme
@@ -18,7 +17,8 @@ from advisor_theme import BG, INK, MUTED, ACCENT, SOFT, LINE, FONT, WARN
 from threading import Event
 from time import perf_counter
 from pathlib import Path
-from decision_log import DecisionLog
+from decision_log import DecisionLog, export_logs, VERSION, RESULTS
+from datetime import datetime
 import logging
 import json
 from tkinter import ttk, filedialog, messagebox
@@ -27,11 +27,12 @@ import numpy as np
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from engine import cards, suggest, get_move_type, show, bid_score, HistoryConflict, LEVELS, deepen
-from engine import compare_routes, start_workers
+from engine import compare_routes, start_workers, ordered_actions, DECK
 import tempo
 import cooperation
 import loss_replay
 import regression_cases
+import settlement
 import bidding
 from endgame import legal
 from action_history import ActionTrail, follows, valid_transition
@@ -39,11 +40,14 @@ from vision import capture, read, user, landlord, turn_state, bottom_cards, turn
 from counter import LocalCounter, LABELS, read_seats, read_seat_digits
 from jj_recognition import recognize
 import jj_recognition
+import resnet_policy
 from table_image import prepare_table, sidebar_end
 from samples import ROOT as SAMPLE_DIR
 from samples import Collector
 from review import Review, pending
 from train_jj import retrain
+
+APP_TITLE=f'出牌助手 V{VERSION}'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
 
 
 def inspect_table(image=None):
@@ -54,12 +58,24 @@ def inspect_table(image=None):
 
 
 def analyze_table(image,templates,cache=None):
+    return read_frame(image,templates,cache)[0]
+
+
+def read_frame(image,templates,cache=None):
     state=turn_state(image)
     seat=-1 if state.startswith('bid') else landlord(image)
     if state=='settled':
-        return ('','',''),seat,state
+        return (('','',''),seat,state),''
+    bottom=bottom_cards(image) if seat>=0 else ''
+    if state=='wait' and seat>=0 and len(templates[0])==17:
+        reveal=jj_recognition.revealed_bottom(image)
+        if reveal:
+            hand,_,_=recognize(image,templates,seat,cache,bidding=True)
+            if (hand==templates[0] and '?' not in hand and not Counter(cards(hand+reveal))-DECK
+                    and (not bottom or cards(bottom)==cards(reveal))):
+                return ((hand,'',''),seat,state),reveal
     values=recognize(image,templates,seat,cache,bidding=state.startswith('bid'))
-    return values,seat,state
+    return (values,seat,state),bottom
 
 
 def screenshot_table(image):
@@ -106,6 +122,56 @@ def display_move(move):
     return move if move=='要不起' else '出 '+move
 
 
+class Opening:
+    """Collect the pre-play reveal only. Never infer a bottom from later tricks."""
+    def __init__(self):
+        self.hand=None
+        self.first=''
+        self.pair=''
+        self.last=''
+        self.started=None
+        self.done=False
+
+    def observe(self,frame,templates,accepted,now):
+        (hand,left,right),seat,state=frame
+        if self.done or seat<0:
+            return
+        if self.started is not None and now-self.started>9:
+            self.done=True
+            return
+        if state=='forced' or (state=='play' and accepted):
+            self.done=True
+        if seat==0 and accepted and self.hand and len(hand)==20 and '?' not in hand:
+            self.done=True
+            full=Counter(cards(hand))
+            extra=full-Counter(self.hand)
+            if sum(extra.values())==3 and not full-DECK:
+                return tuple(sorted(extra.elements()))
+        if self.done or state!='wait' or not templates or len(templates[0])!=17 or '?' in templates[0]:
+            return
+        if accepted and hand==templates[0] and not self.hand:
+            self.hand=cards(hand)
+            self.started=now
+        if (not self.hand or seat==0 or cards(templates[0])!=self.hand or any(templates[1:])
+                or '?' in left+right or hand not in ('?',templates[0])):
+            return
+        # The animation enters the two overlapping recognition rows as
+        # 1+0, 2+0, 2+1, then fades. A second sighting verifies the last rank.
+        if not self.first and len(left)==1 and not right:
+            self.first=left
+        elif self.first and len(left)==2 and left.startswith(self.first) and not right:
+            self.pair=left
+        elif self.pair and len(right)==1:
+            if not self.last and left==self.pair:
+                self.last=right
+            elif self.last:
+                self.done=True
+                ranks=self.pair+self.last
+                if (right==self.last and left in ('',self.pair,self.pair[1])
+                        and not set(ranks)&set('XD') and not Counter(self.hand+cards(ranks))-DECK):
+                    return tuple(cards(ranks))
+
+
 class Advisor:
     def __init__(self):
         self.counter=LocalCounter()
@@ -114,6 +180,7 @@ class Advisor:
     def reset(self):
         self.counter.clear()
         self.seat=-1
+        self.opening=Opening()
         self.history=[]
         self.bottom=()
         self.pending_bottom=''
@@ -205,6 +272,8 @@ class Advisor:
             except ValueError:
                 self.previous=None
                 return '请核对叫分手牌'
+            if trace is not None:
+                trace.update(bid_minimum=minimum,bid_suggestion=score)
             return f'建议叫 {score} 分' if score else '建议不叫'
         if state=='settled':
             if self.seat>=0:
@@ -341,7 +410,7 @@ class Advisor:
             try:
                 move=suggest(h,l,r,seat,self.history,bar,remaining,
                              plan=self.plan if instant else None,trace=trace,bottom=self.bottom,
-                             secure=SEARCH_PROFILE=='secure' and not self.gaps and not self.incomplete)
+                             secure=SEARCH_PROFILE in ('classic','secure') and not self.gaps and not self.incomplete)
                 message=display_move(move)
             except HistoryConflict:
                 # Never delete a committed turn just to make an OCR conflict disappear.
@@ -360,21 +429,69 @@ class Advisor:
         return message
 
 
-def scan_window(collect=False,cache=None):
+def timely_search(data,seconds,elapsed_ms):
+    if seconds is not None:
+        return seconds>=4
+    if not data.get('clock_missing'):
+        return False
+    if data.get('reason') in ('forced_finish','endgame'):
+        return elapsed_ms<=1000
+    if data.get('reason')!='improved':
+        return False
+    if data.get('mode')=='enumerate':
+        return elapsed_ms<=1000 and data.get('possible',0)>0 and data.get('covered')==data['possible']
+    # With no clock, never use unconfirmed samples or a late change.
+    return bool(elapsed_ms<=2250 and data.get('mode')=='sample' and data.get('finish_sample')
+                and data.get('trials',0)>=96 and data.get('check_trials',0)>=24
+                and data.get('check_net',0)>=2 and data.get('gain',0)>=max(.08,data.get('margin',0)+.01))
+
+
+def scan_window(collect=False,cache=None,read_result=False):
     image=prepare_table(capture(window_only=True) if collect else capture())
     if len(image)<745:
         raise ValueError('未定位牌桌，请检查窗口布局')
     templates=read(image)
-    frame=analyze_table(image,templates,cache)
-    bottom=bottom_cards(image) if frame[1]>=0 else ''
+    frame,bottom=read_frame(image,templates,cache)
+    if frame[2]=='wait' and frame[1]>=0 and frame[0][0] and '?' not in ''.join(frame[0]):
+        hand,left,right=map(cards,frame[0])
+        target=left or right
+        if len(hand)<=20 and get_move_type(target)['type']!=15:
+            ordered_actions(tuple(hand),tuple(target))
+            if target:
+                ordered_actions(tuple(hand),())
     seconds=turn_seconds(image) if frame[2]=='play' else None
-    return frame,None,image if collect else None,templates,read_seat_digits(image,frame[1]),bottom,seconds
+    scan=frame,None,image if collect else None,templates,read_seat_digits(image,frame[1]),bottom,seconds
+    if read_result and frame[2]=='settled':
+        return (*scan,settlement.recognize(image))
+    return scan
 
 
 class Vote:
     """Confirm the latest full observation. Never synthesize a hand from different turns."""
     def __init__(self):
         self.frames=deque(maxlen=5)
+        self.reference=None
+        self.short_since=None
+
+    def transient(self,frame,now):
+        (hand,left,right),seat,state=frame
+        if not self.reference or seat<0 or state not in ('play','wait') or not hand:
+            self.short_since=None
+            return False
+        if '?' in hand:
+            return False
+        (old,l,r),prior,phase=self.reference
+        # A confirmed play -> wait or new target is positive evidence of
+        # progression. Do not hold a real move just because it was a single.
+        # A previous trick can fade out during an already pending wait frame.
+        fading=self.short_since is not None and phase==state=='wait' and not (left or right)
+        if (prior==seat and phase in ('play','wait') and not (phase=='play' and state=='wait')
+                and ((left,right)==(l,r) or fading) and 0<len(old)-len(hand)<=2 and Counter(hand)<Counter(old)):
+            if self.short_since is None:
+                self.short_since=now
+            return now-self.short_since<1.05
+        self.short_since=None
+        return False
 
     def accept(self,frame):
         values,seat,state=frame
@@ -383,7 +500,11 @@ class Vote:
         self.frames.append(frame)
         if not values[0] or '?' in ''.join(values) or seat<0:
             return False
-        return (len(self.frames)>=2 and self.frames[-2]==frame) or self.frames.count(frame)>=3
+        accepted=(len(self.frames)>=2 and self.frames[-2]==frame) or self.frames.count(frame)>=3
+        if accepted:
+            self.reference=frame
+            self.short_since=None
+        return accepted
 
 class Window:
     def __init__(self,root):
@@ -407,6 +528,8 @@ class Window:
         self.row_cache=jj_recognition.RowCache()
         self.analysis=ThreadPoolExecutor(1)
         self.workers=None
+        self.accelerator=None
+        self.warm_stop=Event()
         self.replay_pool=ThreadPoolExecutor(1)
         self.loss_stop=Event()
         self.search=None
@@ -501,7 +624,12 @@ class Window:
         root.bind('<F10>',lambda e:self.compact())
         root.bind('<F11>',lambda e:self.open_tab(2))
         self.small=False
+        self.restoring=True
         self.restore_window()
+        self.restoring=False
+        self.events.operation('启动助手',f'{APP_TITLE}，{self.level.get()}，{self.model.get()}，'
+                              f'置顶 {self.pin.get()}，精简 {self.small}，详情 {self.detail}')
+        self.last_connection=None
         self.scan()
 
     def button(self,where,text,action):
@@ -585,8 +713,49 @@ class Window:
             self.refresh_review()
         self.tabs.select(index)
 
+    def tab_changed(self,event):
+        index=self.tabs.index('current')
+        if self.detail:
+            self.events.operation('切换页面',self.tabs.tab(index,'text'))
+        if index==2:
+            self.refresh_review()
+
+    def toggle_pin(self):
+        self.root.attributes('-topmost',self.pin.get())
+        self.events.operation('窗口置顶','开启' if self.pin.get() else '关闭')
+
+    def export_records(self):
+        target=filedialog.asksaveasfilename(parent=self.root,title='保存操作记录（含牌局数据）',
+            initialfile=datetime.now().strftime('JJAdvisor-操作记录-%Y%m%d-%H%M%S-%f.zip'),
+            defaultextension='.zip',filetypes=[('ZIP 压缩包','*.zip')])
+        if not target:
+            return
+        self.events.operation('导出操作记录')
+        self.export_button.configure(state='disabled',text='导出中…')
+        job=self.replay_pool.submit(export_logs,self.events.directory,target)
+
+        def complete():
+            if not job.done():
+                self.root.after(100,complete)
+                return
+            self.export_button.configure(state='normal',text='导出操作记录')
+            try:
+                job.result()
+            except Exception as error:
+                self.events.operation('导出失败',type(error).__name__)
+                messagebox.showerror('导出失败','请检查日志目录和保存位置的读写权限及剩余空间。',parent=self.root)
+                return
+            self.events.operation('导出完成','部分记录写入失败' if self.events.record_failed else '')
+            if self.events.record_failed:
+                messagebox.showwarning('导出完成','部分记录写入失败，压缩包仅包含已保存的记录。',parent=self.root)
+            else:
+                messagebox.showinfo('导出完成','操作记录、牌局明细和胜率分析已保存到压缩包。',parent=self.root)
+        self.root.after(100,complete)
+
     def compact(self):
         self.small=not self.small
+        if not self.restoring:
+            self.events.operation('精简界面' if self.small else '完整界面')
         if self.small:
             self.card_panel.pack_forget()
             self.compact_count.pack(side='left')
@@ -632,7 +801,10 @@ class Window:
     def confirm_reset(self):
         if self.saved_game or not self.events.pending or messagebox.askyesno(
                 '重置本局','清空当前出牌记录并重新识别？',parent=self.root):
+            self.events.operation('重置',self.status.get())
             self.reset()
+        else:
+            self.events.operation('取消重置')
 
     def set_editable(self,enabled):
         self.role.configure(state='readonly' if enabled else 'disabled')
@@ -652,13 +824,14 @@ class Window:
         self.previous_sizes=None
         self.last_clock=None
         self.snapshot=None
-        self.vote.frames.clear()
+        self.vote=Vote()
         self.clear_table()
         self.render()
         caption='返回实战'
         self.pause.configure(text=caption,image=self.icons[caption])
 
     def start_trial(self):
+        self.events.operation('进入手动试算')
         self.isolate()
         self.offline=False
         self.trial=True
@@ -675,8 +848,16 @@ class Window:
         top.pack(fill='x')
         self.route_stop=Event()
         self.archive=tk.BooleanVar(value=False)
-        self.route_button=self.button(top,'比较路线',self.compare_turn)
-        tk.Checkbutton(top,text='疑难',variable=self.archive,command=self.refresh_review,
+        actions=tk.Frame(page,bg=BG)
+        actions.pack(fill='x')
+        self.route_button=self.button(actions,'比较路线',self.compare_turn)
+        self.outcome_label=tk.Label(actions,text='我方胜负',bg=BG,fg=MUTED,font=(FONT,9),width=18,anchor='w')
+        self.outcome_label.pack(side='left')
+        self.outcome_box=ttk.Combobox(actions,values=('未标记','胜','负'),state='disabled',width=7)
+        self.outcome_box.pack(side='left',padx=6)
+        self.outcome_box.bind('<<ComboboxSelected>>',self.mark_outcome)
+        self.outcome_id=None
+        tk.Checkbutton(top,text='疑难',variable=self.archive,command=self.filter_review,
                        bg=BG,fg=INK,font=(FONT,9)).pack(side='right')
         self.route_button.configure(state='disabled')
         tk.Label(top,textvariable=self.summary,bg=BG,fg=MUTED,font=(FONT,9)).pack(side='left')
@@ -695,14 +876,38 @@ class Window:
         self.recap.configure(yscrollcommand=detail_scroll.set)
         detail_scroll.pack(side='right',fill='y')
         self.recap.pack(fill='both',expand=True)
-        self.tabs.bind('<<NotebookTabChanged>>',lambda e:self.refresh_review()
-                       if self.tabs.index('current')==2 else None)
+        self.tabs.bind('<<NotebookTabChanged>>',self.tab_changed)
+
+    def filter_review(self):
+        self.events.operation('复盘筛选','疑难' if self.archive.get() else '常规')
+        self.refresh_review()
+
+    def mark_outcome(self,event):
+        result=(None,'win','loss')[self.outcome_box.current()]
+        if result==self.events.last_result:
+            return
+        if not self.events.mark_result(self.outcome_id,result):
+            self.refresh_review()
+            messagebox.showwarning('未保存胜负','请核对复盘局号及日志目录写入权限。',parent=self.root)
+        else:
+            self.show_outcome()
+
+    def show_outcome(self):
+        log=self.events
+        self.outcome_box.configure(state='readonly' if self.outcome_id else 'disabled')
+        self.outcome_box.set(RESULTS[log.last_result] if self.outcome_id else '–')
+        label='我方胜负'
+        if self.outcome_id and not log.last_result and log.last_estimate:
+            label+=' · 推测'+RESULTS[log.last_estimate]
+        self.outcome_label.configure(text=label)
 
     def refresh_review(self):
         log=self.events
         if not log.review and not log.last_review:
             log.restore_review()
         self.rows=log.cases() if self.archive.get() else list(log.review or log.last_review)
+        self.outcome_id=log.last_deal_id if self.rows and not self.archive.get() and not log.review else None
+        self.show_outcome()
         stats=log.stats if log.review else log.last_stats
         self.rounds.delete(*self.rounds.get_children())
         if not self.rows:
@@ -736,7 +941,7 @@ class Window:
         self.loss_stop.set()
         token=self.loss_stop=Event()
         def replay():
-            if SEARCH_PROFILE=='secure':
+            if SEARCH_PROFILE in ('classic','secure'):
                 try:
                     regression_cases.archive(rows,self.events.directory/'loss_cases.jsonl')
                 except OSError:
@@ -755,7 +960,7 @@ class Window:
             except Exception:
                 logging.exception('自动复盘失败')
                 return
-            self.events.write('loss_replay',reviewed_deal=self.events.deal-1,estimated=True,**result)
+            self.events.write('loss_replay',reviewed_deal=self.events.last_deal,estimated=True,**result)
             best=result['best']
             if best:
                 for row in rows:
@@ -772,6 +977,7 @@ class Window:
         if not selection:
             return
         row=self.rows[int(selection[0])]
+        self.events.operation('比较路线',f"{row.get('deal_id') or row.get('origin','')} 第{row['turn']}轮")
         self.route_stop.set()
         token=self.route_stop=Event()
         self.route_button.configure(state='disabled',text='推演中')
@@ -798,6 +1004,8 @@ class Window:
         if not selection:
             return
         r=self.rows[int(selection[0])]
+        if event and self.detail and self.tabs.index('current')==2:
+            self.events.operation('查看复盘',f"{r.get('deal_id') or r.get('origin','')} 第{r['turn']}轮，建议 {r['final']}，实出 {r['actual']}")
         self.route_stop.set()
         enabled=(r.get('history') is not None and r.get('used_counts') and all(r['used_counts'])
                  and len(r['scores'])>1 and not r['issue'])
@@ -842,7 +1050,7 @@ class Window:
             if a.get('proof_worlds'):
                 lines.append(f"残局验证    覆盖 {a['proof_worlds']} 种分牌，首出 {a['closing']}")
             if a.get('forced_control'):
-                lines.append('对手报单，过牌会交还牌权')
+                lines.append('对手报单，已排除必输走法')
             opponents=cooperation.summary(a.get('opponents') or {})
             if opponents:
                 lines.append('本局接牌    '+opponents)
@@ -910,7 +1118,7 @@ class Window:
         self.button(row,'打开截图',self.open_image)
         self.pin=tk.BooleanVar(value=True)
         tk.Checkbutton(row,text='置顶',bg=BG,variable=self.pin,
-            command=lambda:self.root.attributes('-topmost',self.pin.get())).pack(side='right')
+            command=self.toggle_pin).pack(side='right')
         for name,var in zip(('手牌','左家','右家'),self.fields):
             line=tk.Frame(self.details,bg=BG)
             line.pack(fill='x',pady=2)
@@ -954,13 +1162,16 @@ class Window:
         self.model.pack(side='right',padx=4)
         self.model.bind('<<ComboboxSelected>>',self.switch_model)
         self.models=['cards-v6.weights','cards.weights']
+        logs=tk.Frame(settings,bg=BG)
+        logs.pack(fill='x',pady=6)
+        tk.Label(logs,text='本地记录操作和牌局',bg=BG,fg=MUTED).pack(side='left')
+        self.export_button=self.button(logs,'导出操作记录',self.export_records)
 
     def show_model(self,data):
         if data is self.model_snapshot and self.report.cget('state')=='disabled':
             return
         self.model_snapshot=data
         box=self.report
-        offset=box.yview()[0] if data and data.get('preview') else 0
         box.configure(state='normal')
         box.delete('1.0','end')
         def line(value,tag=''):
@@ -980,10 +1191,13 @@ class Window:
                 line('ResNet 建议    '+data['resnet_move'],'head')
             elif data.get('resnet_error'):
                 line('ResNet 不可用，沿用 DouZero','warn')
+            if 'check_trials' in data:
+                label='复核不足' if data['check_trials']<24 else f"候选净胜 {data['check_net']:+d} 局"
+                line(f"换策略复核    {data['check_trials']} 组 · {label}")
             if data.get('proof_worlds'):
                 line(f"残局验证    {data['proof_worlds']} 种分牌均可胜 · {data['closing']}",'head')
             if data.get('forced_control'):
-                line('对手报单，过牌会交还牌权','head')
+                line('对手报单，已排除必输走法','head')
             opponents=cooperation.summary(data.get('opponents') or {})
             if opponents:
                 line('本局接牌    '+opponents)
@@ -1001,26 +1215,19 @@ class Window:
                 line(f"分牌覆盖   {data['covered']}/{data['possible']}   合并后 {data['trials']} 组")
             reason={'incomplete':'未遍历完，保留初评','few_samples':'样本不足，保留初评',
                     'uncertain':'评分波动较大，保留初评','small_gain':'优势不足，保留初评',
-                    'improved':'推演与模型有分歧'}.get(data.get('reason'))
+                    'reply_conflict':'换策略后候选落后，保留初评','improved':'推演与模型有分歧'}.get(data.get('reason'))
             if data.get('disagreement'):
-                line('推演有分歧 · '+('已更新主建议' if data.get('adopted') else '保留模型建议'),'head')
+                line('推演有分歧 · '+('采用推演结果' if data.get('adopted') else '保留模型建议'),'head')
             elif reason:
                 line(reason,'head')
             if data.get('comparison'):
                 line(('推演均分最高   ' if data.get('means') else '残局参考   ')+data['comparison'],'head')
-            if data.get('preview'):
-                p=data['preview']
-                if p['possible']:
-                    line(f"遍历中   {p['covered']}/{p['possible']}   暂不排名",'head')
-                else:
-                    line(f"阶段评分 · {p['trials']} 组 · 仅供参考",'head')
             if data.get('terminal'):
                 line('完整分牌模拟 · 获胜分配数','head')
                 for move,wins in sorted(data['wins'],key=lambda row:-row[1]):
                     line(f"{wins}/{data['total']}    {move}")
             elif data.get('means'):
-                if not data.get('preview'):
-                    line('推演后评分','head')
+                line('推演后评分','head')
                 for move,value in sorted(data['means'],key=lambda row:-row[1]):
                     line(f'{value:+.4f}    {move}')
             elif data.get('wins'):
@@ -1042,9 +1249,10 @@ class Window:
             line('最近动作 · 从早到晚','head')
             line(' / '.join(data['recent']))
         box.configure(state='disabled')
-        box.yview_moveto(offset)
+        box.yview_moveto(0)
 
     def collection_changed(self):
+        self.events.operation('本地采集','开启' if self.collect.get() else '关闭')
         self.collector.previous=None
         self.root.title(APP_TITLE+(' · 本地采集中' if self.collect.get() else ''))
 
@@ -1053,28 +1261,35 @@ class Window:
         game=self.saved_game[0] if self.saved_game else self.session
         if game.seat>=0 or self.events.pending:
             self.model_note.set('下一局生效')
+            self.events.operation('预约切换识牌模型',self.model.get())
         else:
             self.activate_model()
 
     def activate_model(self):
         if self.pending_model:
             jj_recognition.active_model=self.pending_model
+            if self.accelerator:
+                self.accelerator.submit(warm_recognition,self.pending_model)
             self.pending_model=None
             self.row_cache=jj_recognition.RowCache()
             self.model_note.set('已启用')
+            if not self.restoring:
+                self.events.operation('启用识牌模型',self.model.get())
 
     def review(self):
         items=pending(self.collector.directory)
+        self.events.operation('打开牌面复核',f'{len(items)} 个样本')
         if not items:
             messagebox.showinfo('牌面复核','暂无待复核样本。开启本地采集后，稳定牌面会自动去重保存。',parent=self.root)
             return
         self.edit()
-        Review(self.root,items)
+        Review(self.root,items,self.events.operation)
 
     def train(self):
         if self.training:
             return
         self.edit()
+        self.events.operation('开始训练')
         self.training=self.pool.submit(retrain,self.collector.directory)
         self.pause.configure(state='disabled')
         self.train_button.configure(state='disabled',text='训练中')
@@ -1099,8 +1314,10 @@ class Window:
                 report+=' 下一局启用。' if self.pending_model else ' 本次运行已启用新模型。'
             else:
                 report+=' 未超过 V6，当前模型不变。'
+            self.events.operation('训练完成',f'{baseline} → {result} / {total}')
             messagebox.showinfo('训练完成',report,parent=self.root)
         except Exception as error:
+            self.events.operation('训练未完成',type(error).__name__)
             messagebox.showinfo('训练未完成',str(error),parent=self.root)
         finally:
             self.training=None
@@ -1109,9 +1326,12 @@ class Window:
         sel=self.log.selection()
         if sel:
             self.warning.set('  /  '.join(self.log.item(sel[0],'values')))
+            self.events.operation('查看出牌记录',self.warning.get())
 
     def expand(self):
         self.detail=not self.detail
+        if not self.restoring:
+            self.events.operation('展开详情' if self.detail else '收起详情',self.tabs.tab('current','text'))
         if self.detail:
             self.refresh_review()
             self.tabs.pack(fill='x')
@@ -1131,7 +1351,7 @@ class Window:
                 self.root.geometry(f'+{max(0,self.root.winfo_x())}+{limit}')
 
     def edit(self,event=None):
-        self.cancel_search()
+        self.cancel_search('切换试算或截图')
         self.offline_frame=None
         if self.live:
             self.toggle()
@@ -1147,31 +1367,33 @@ class Window:
             self.route_stop.set()
             self.loss_stop.set()
             self.save_window()
+            self.cancel_search('关闭助手',closing=True)
             self.events.close()
-            self.stop.set()
             self.analysis.shutdown(wait=False,cancel_futures=True)
             self.replay_pool.shutdown(wait=False,cancel_futures=True)
 
-    def cancel_search(self):
+    def cancel_search(self,reason='取消推演',*,closing=False):
         self.stop.set()
         if self.search:
             if self.live:
-                self.events.write('cancel',frame=self.active_key[0],elapsed_ms=self.search_ms(),
+                self.events.write('cancel',reason=reason,frame=self.active_key[0],elapsed_ms=self.search_ms(),
                                   search_snapshot=self.search_trace.copy())
             self.search.cancel()
         self.search=None
         self.active_key=None
         self.final_move=None
         self.completed_report=None
-        self.progress.set(self.budget_text())
+        if not closing:
+            self.progress.set(self.budget_text())
 
     def change_level(self,event=None):
-        self.cancel_search()
+        self.cancel_search('切换强度')
         try:
             LEVEL_FILE.parent.mkdir(parents=True,exist_ok=True)
             LEVEL_FILE.write_text(str(self.selected_level()),encoding='ascii')
         except OSError:
             self.progress.set('仅本次生效')
+        self.events.operation('切换思考强度',self.level.get())
         if self.live:
             self.session.previous=None
         elif self.offline and self.offline_frame:
@@ -1183,21 +1405,27 @@ class Window:
         level=self.selected_level()
         if frame[2]!='play' or not message.startswith(('出 ','建议过牌')):
             if self.active_key:
-                self.cancel_search()
+                self.cancel_search('当前无需推演')
             else:
                 self.progress.set(self.budget_text())
             return message
+        # Late counter or bottom-card readings must not replace a published move.
+        if self.final_move and self.active_key and self.active_key[0]==frame:
+            return self.final_move
+        key=(frame,bar,remaining,level,self.session.used_bottom)
         if not plan or not remaining or not bar:
             if self.active_key:
-                self.cancel_search()
+                self.cancel_search('缺少推演条件')
             if not bar:
                 self.progress.set('仅供参考 · 记录不全')
             elif not plan:
                 self.progress.set('即时建议')
             else:
                 self.progress.set(self.budget_text())
+            self.active_key=key
+            self.final_move=message
+            self.show_model(self.session.decision)
             return message
-        key=(frame,bar,remaining,level,self.session.used_bottom)
         if key==self.active_key and self.search and self.search.done():
             self.finish_search()
         reserve=6 if level==4 else 4
@@ -1205,11 +1433,11 @@ class Window:
         if self.live and seconds is not None and seconds<=reserve:
             if self.final_move and key==self.active_key:
                 return self.final_move
-            self.cancel_search()
+            self.cancel_search('倒计时不足')
             self.active_key=key
             self.show_model(self.session.decision)
             self.final_move=message
-            self.progress.set('快答 · 即将超时')
+            self.progress.set('即将超时')
             return message
         # Restart only a pending short fallback, never replace an already shown result.
         recovered=(self.live and key==self.active_key and self.search is not None
@@ -1217,7 +1445,7 @@ class Window:
                    and seconds>=reserve+3 and LEVELS[level][1]>2)
         if key!=self.active_key or recovered:
             elapsed=perf_counter()-self.search_start if recovered else 0.
-            self.cancel_search()
+            self.cancel_search('倒计时恢复' if recovered else '推演输入变化')
             self.active_key=key
             self.stop=Event()
             self.search_start=perf_counter()
@@ -1229,14 +1457,25 @@ class Window:
             if self.live:
                 budget=min(max(0.,budget-elapsed),seconds-reserve-refresh if seconds is not None else 2.)
                 self.events.write('search_start',frame=frame,level=level,budget=budget,
-                                  seconds=seconds,quick=message)
+                                  seconds=seconds,quick=message,
+                                  workers=getattr(self.workers,'capacity',0),
+                                  gpu_ocr=jj_recognition.gpu_ready(jj_recognition.active_model),
+                                  gpu_batches=resnet_policy.gpu_batches())
             options={'pool':self.workers} if self.workers else {}
             if SEARCH_PROFILE!='classic':
                 options['profile']=SEARCH_PROFILE
             self.search=self.analysis.submit(deepen,plan[0],level,self.stop,self.search_trace,budget,**options)
-            self.progress.set(f'初评 · 最多 {budget:g} 秒')
+            self.show_model(None)
+            self.progress.set(f'最多 {budget:g} 秒')
             self.root.after(40,self.check_search,self.stop)
-        return self.final_move or message
+        if (not self.final_move and self.live and self.search and self.search_ms()>=450
+                and self.session.previous==frame and (self.session.decision or {}).get('reliable')
+                and not self.session.gaps and not self.session.incomplete):
+            if 'preview_ms' not in self.search_trace:
+                self.search_trace['preview_ms']=self.search_ms()
+                self.events.write('preview',quick=message,elapsed_ms=self.search_trace['preview_ms'])
+            return '初评 · '+message
+        return self.final_move or '思考中'
 
     def check_search(self,token):
         if token is not self.stop or token.is_set() or self.search is None:
@@ -1244,14 +1483,12 @@ class Window:
         if not self.search.done():
             part=self.search_trace.get('partial')
             if (part and part['trials']>self.shown_trials and self.session.decision
-                    and self.session.previous==self.active_key[0] and self.model_snapshot):
+                    and self.session.previous==self.active_key[0]):
                 self.shown_trials=part['trials']
-
-                self.show_model(dict(self.session.decision,preview=part,means=part['means']))
                 if self.live:
                     self.events.write('search_progress',**part)
             elapsed=self.search_ms()/1000
-            self.progress.set(f'初评 · {self.shown_trials} 组 · {elapsed:.1f} 秒')
+            self.progress.set(f'{self.shown_trials} 组 · {elapsed:.1f} 秒')
             self.root.after(40,self.check_search,token)
             return
         # For live tables publish only after another successful scan confirms
@@ -1274,12 +1511,17 @@ class Window:
             reason=data.get('reason')
             different=display_move(move)!=self.session.message
             data['disagreement']=comparison!=self.session.message and reason in (
-                'improved','endgame','forced_finish','uncertain')
-            enough_time=not self.live or (self.latest_seconds is not None and self.latest_seconds>=4)
-            changed=bool(different and reason in ('improved','endgame','forced_finish') and enough_time and
-                         self.session.decision and self.session.decision.get('reliable') and
-                         not self.session.gaps and not self.session.incomplete and
-                         self.session.previous==self.active_key[0])
+                'improved','endgame','forced_finish','uncertain','reply_conflict')
+            enough_time=not self.live or timely_search(data,self.latest_seconds,self.search_ms())
+            blockers=[name for name,blocked in (
+                ('reason',reason not in ('improved','endgame','forced_finish')),
+                ('clock',not enough_time),('unreliable',not (self.session.decision or {}).get('reliable')),
+                ('bottom_conflict',(self.session.decision or {}).get('bottom_conflict')),
+                ('gaps',self.session.gaps),('incomplete',self.session.incomplete),
+                ('frame_changed',self.session.previous!=self.active_key[0])) if blocked]
+            changed=different and not blockers
+            data['adoption_blockers']=blockers if different else []
+            data['publish_seconds']=self.latest_seconds
             data['adopted']=changed
             self.final_move=display_move(move) if changed else self.session.message
             self.result.set(self.final_move)
@@ -1288,16 +1530,17 @@ class Window:
                 if different and not changed:
                     self.completed_report.pop('continuation',None)
                 self.show_model(self.completed_report)
-            status='推演已更新' if changed else '推演有分歧' if data['disagreement'] else note
-            if reason=='few_samples':
-                status='样本不足 · 用初评'
+            status={'few_samples':'样本不足','incomplete':'未算完','reply_conflict':'复核保留初评'}.get(reason,note)
+            if data['disagreement'] or '快答' in status or '初评' in status:
+                status='推演结束'
             self.progress.set(f'{status} · {self.search_ms()/1000:.1f} 秒')
             if self.live:
                 self.events.write('search',frame=self.active_key[0],elapsed_ms=self.search_ms(),
                                   result=self.final_move,comparison=comparison,note=note,**self.search_trace)
         except Exception as error:
             if self.live:
-                self.events.write('search_error',error=type(error).__name__,result=self.session.message)
+                self.events.write('search_error',error=type(error).__name__,result=self.session.message,
+                                  elapsed_ms=self.search_ms(),publish_seconds=self.latest_seconds)
             logging.exception('推演失败')
             self.final_move=self.session.message
             self.result.set(self.final_move)
@@ -1307,7 +1550,7 @@ class Window:
     def toggle(self):
         if self.training is not None:
             return
-        self.cancel_search()
+        self.cancel_search('暂停识别')
         if self.live and self.session.last:
             self.hold_table()
         if not self.live and self.saved_game:
@@ -1327,9 +1570,10 @@ class Window:
         self.set_editable(False)
         self.clear_table()
         self.live=not self.live
+        self.events.operation('恢复识别' if self.live else '暂停识别',self.result.get())
         if self.events.pending:
             self.events.write('resume' if self.live else 'pause')
-        self.vote.frames.clear()
+        self.vote=Vote()
         self.job=None
         caption='暂停' if self.live else '恢复'
         self.pause.configure(text=caption,image=self.icons[caption])
@@ -1357,21 +1601,24 @@ class Window:
             self.status.set('手动试算')
             normalized=tuple(show(m) for m in (hand,left,right))
             self.table_info((normalized,self.role.current(),'play'),manual=True)
+            self.events.operation('手动计算',f'地主 {self.role.get()}，手牌 {normalized[0]}，'
+                                  f'左家 {normalized[1]}，右家 {normalized[2]}，建议 {move}')
             self.progress.set('即时建议')
             self.count.set('实时记牌已暂停')
             for n in self.numbers:
                 n.configure(text='–',fg=MUTED)
         except ValueError as error:
+            self.events.operation('手动计算失败',type(error).__name__)
             self.show_model(None)
             self.result.set(str(error))
 
     def reset(self,reason='reset'):
-        self.cancel_search()
+        self.cancel_search(reason)
         if not self.saved_game:
             self.events.reset(reason)
             self.activate_model()
         self.offline_frame=None
-        self.vote.frames.clear()
+        self.vote=Vote()
         self.previous_sizes=None
         self.last_clock=None
         self.suspended=None
@@ -1394,6 +1641,7 @@ class Window:
         path=filedialog.askopenfilename(parent=self.root,filetypes=[('牌局截图','*.jpg *.jpeg *.png *.bmp')])
         if not path:
             return
+        self.events.operation('打开截图')
         self.isolate()
         self.trial=False
         self.set_editable(False)
@@ -1404,14 +1652,16 @@ class Window:
             if image is None:
                 raise ValueError('图片无法读取')
             image=prepare_table(screenshot_table(image))
-            frame=analyze_table(image,read(image))
+            frame,bottom=read_frame(image,read(image))
             sizes=read_seats(image,frame[1])
-            self.offline_frame=(frame,None,sizes,None,bottom_cards(image))
+            self.offline_frame=(frame,None,sizes,None,bottom)
             for _ in range(2):
                 self.apply(*self.offline_frame)
             if frame[2]!='settled':
                 self.status.set('截图分析')
-        except (ValueError,cv2.error) as error:
+            self.events.operation('截图分析',f'牌面 {frame[0]}，建议 {self.result.get()}')
+        except (ValueError,cv2.error,OSError) as error:
+            self.events.operation('截图分析失败',type(error).__name__)
             self.result.set(str(error) if isinstance(error,ValueError) else '图片无法读取')
 
     def render(self):
@@ -1444,8 +1694,8 @@ class Window:
             self.session.repair=None
             self.resume_candidate=None
             self.events.write('suspend',seat=self.session.seat,hand=show(self.session.last[0]))
-        self.cancel_search()
-        self.vote.frames.clear()
+        self.cancel_search('暂失牌桌')
+        self.vote=Vote()
         self.previous_sizes=None
         self.last_clock=None
         self.session.trail=ActionTrail()
@@ -1541,14 +1791,18 @@ class Window:
             self.events.pending['context']['repaired']=show(lost)
         self.events.write('history_repaired',move=show(lost),sizes=after,observed=digits)
 
-    def apply(self,frame,bar=None,remaining=None,templates=None,bottom='',seconds=None):
+    def apply(self,frame,bar=None,remaining=None,templates=None,bottom='',seconds=None,settlement_reading=None):
         raw=frame
         values,seat,state=frame
+        if self.live and self.vote.transient(frame,perf_counter()):
+            self.events.write('hand_pending',frame=frame)
+            self.result.set('识别中' if state=='play' else '等待你的回合')
+            return
         if self.active_key and self.active_key[0]!=frame:
             # Do not publish through an ambiguous frame. Reuse work only
             # after the exact same turn has been confirmed again.
             if '?' not in ''.join(values) or state!='play' or self.active_key[0][1]!=seat:
-                self.cancel_search()
+                self.cancel_search('牌面变化 · '+state)
         hand=values[0]
         if self.live and self.session.last and state in ('wait','forced','play'):
             if not hand and self.suspended is None:
@@ -1558,6 +1812,7 @@ class Window:
                 self.result.set('等待确认牌桌')
                 return
         if state=='settled':
+            self.vote=Vote()
             self.suspended=None
             self.resume_candidate=None
             self.previous_sizes=None
@@ -1589,6 +1844,7 @@ class Window:
             if age<3.0:
                 seconds=max(0,int(self.last_clock[1]-age))
         accepted=self.vote.accept(frame)
+        log_frame=self.live and self.events.track_deal(hand,seat,state,accepted)
         if self.active_key and self.active_key[0]==frame and self.session.last and not self.session.between:
             self.session.previous=frame
         if accepted:
@@ -1603,6 +1859,13 @@ class Window:
             self.session.seat=seat
         if seat>=0:
             if hand and state!='settled':
+                if not self.session.last and not self.session.bottom:
+                    revealed=self.session.opening.observe(frame,templates,accepted,perf_counter())
+                    if revealed and (not bottom or tuple(cards(bottom))==revealed):
+                        self.session.bottom=revealed
+                        self.session.observed=[set(),set()]
+                        if self.live:
+                            self.events.write('opening_bottom',ranks=show(revealed),seat=seat)
                 self.session.observe_bottom(bottom)
             self.role.current(seat)
         else:
@@ -1637,6 +1900,10 @@ class Window:
         prior_seat=self.session.seat
         started=perf_counter()
         quick=self.session.update(frame,remaining=confirmed,instant=True,trace=trace)
+        if self.live:
+            trace.update(level=self.selected_level(),profile=SEARCH_PROFILE,clock_used=seconds,
+                         model=Path(jj_recognition.active_model).name,
+                         gaps=self.session.gaps,incomplete=self.session.incomplete)
         if self.live and 'reason' in trace:
             trace['decision_mode']='assisted'
             trace['quick_ms']=round((perf_counter()-started)*1000)
@@ -1666,28 +1933,25 @@ class Window:
         message=self.refine(frame,bar,sizes,quick,seconds)
         if self.final_move and self.model_snapshot is None and self.active_key and self.active_key[0]==frame:
             self.show_model(self.completed_report or self.session.decision)
-        elif not self.final_move and not (self.search and self.model_snapshot and self.model_snapshot.get('preview')):
+        elif not self.final_move and self.search is None:
             self.show_model(self.session.decision if state=='play' and quick==self.session.message else None)
         self.result.set(message)
-        if self.live:
+        if log_frame or (self.live and 'reason' in trace):
             self.events.write('decision' if 'reason' in trace else 'frame',frame=raw,seat=seat,
-                              model=Path(jj_recognition.active_model).name,templates=templates,accepted=accepted,
+                              templates=templates,accepted=accepted,
                               bar=bar,remaining=remaining,confirmed=bar is not None,
                               confirmed_sizes=confirmed,
                               visible_bottom=bottom,confirmed_bottom=show(self.session.bottom),
                               counter=self.counter.counts,counter_issue=self.counter.issue,
                               progress=self.progress.get(),
-                              gaps=self.session.gaps,incomplete=self.session.incomplete,
-                              clock_read=clock_read,clock_used=seconds,
-                              level=self.selected_level(),quick=quick,result=message,
+                              clock_read=clock_read,quick=quick,result=message,
                               searching=self.search is not None,**trace)
-            if prior_seat>=0 and self.session.seat<0:
-                outcome=self.events.reset('settled' if state=='settled' else 'table_lost')
-                if outcome and outcome.get('result')=='loss' and SEARCH_PROFILE in ('tempo','team','secure'):
+            if (state=='settled' and self.events.deal_id) or (prior_seat>=0 and self.session.seat<0):
+                outcome=self.events.reset('settled' if state=='settled' else 'table_lost',settlement_reading)
+                if outcome and outcome.get('result')=='loss':
                     self.review_loss()
                 self.activate_model()
                 self.refresh_review()
-        self.finish_search()
         identity=('我方地主','左家地主','右家地主')[seat] if seat>=0 else '身份待定'
         self.status.set(identity if state=='settled' else f'{identity} · 手牌 {len(values[0])} 张')
         if state=='settled':
@@ -1712,8 +1976,8 @@ class Window:
             if self.job is not None:
                 frame=bar=remaining=None
                 try:
-                    frame,bar,image,templates,remaining,bottom,seconds=self.job.result()
-                    self.apply(frame,bar,remaining,templates,bottom,seconds)
+                    frame,bar,image,templates,remaining,bottom,seconds,*reading=self.job.result()
+                    self.apply(frame,bar,remaining,templates,bottom,seconds,*reading)
                     if image is not None and self.collect.get():
                         try:
                             if self.collector.observe(image,frame,remaining or self.counter.counts,templates):
@@ -1746,11 +2010,35 @@ class Window:
                     self.hold_table()
                     self.render()
                     self.clear_table()
+            if self.job is not None:
+                connection=self.status.get() if self.status.get() in ('未连接','待核对') else '已连接'
+                if connection!=self.last_connection:
+                    self.last_connection=connection
+                    self.events.operation('牌桌状态',connection)
             if self.training is None:
-                self.job=self.pool.submit(scan_window,self.collect.get(),self.row_cache)
+                self.job=self.pool.submit(scan_window,self.collect.get(),self.row_cache,bool(self.events.deal_id))
             else:
                 self.job=None
         self.root.after(40 if self.live else 90,self.scan)
+
+
+def warm_recognition(model):
+    try:
+        if model not in jj_recognition._accelerated:
+            return jj_recognition.prepare_gpu(model)
+    except Exception:
+        logging.exception('GPU 识牌不可用，使用 CPU')
+
+
+def warm_policy(stop):
+    try:
+        for role in resnet_policy.ORDER:
+            if stop.is_set():
+                return
+            resnet_policy.session(role)
+        resnet_policy.prepare_gpu(stop)
+    except (Exception,SystemExit):
+        logging.exception('GPU 推理不可用，保留 CPU 路径')
 
 
 def main():
@@ -1758,15 +2046,29 @@ def main():
     root=tk.Tk()
     app=Window(root)
     app.workers=start_workers()
+    app.accelerator=ThreadPoolExecutor(1)
+    app.accelerator.submit(warm_policy,app.warm_stop)
+    app.accelerator.submit(warm_recognition,jj_recognition.active_model)
     try:
         root.mainloop()
     finally:
+        app.warm_stop.set()
+        app.accelerator.shutdown(wait=False,cancel_futures=True)
         if app.workers:
             app.workers.shutdown(wait=False,cancel_futures=True)
         app.pool.shutdown(wait=False,cancel_futures=True)
 
 
 if __name__=='__main__':
+    if '--check-ocr' in sys.argv:
+        sys.exit(0 if settlement.self_test() else 1)
+    if '--check-gpu' in sys.argv:
+        with ThreadPoolExecutor(1) as warm:
+            warm.submit(warm_policy,Event()).result()
+            device=warm.submit(warm_recognition,jj_recognition.active_model).result()
+        jj_recognition.yolo_detect(np.zeros((300,1400,3),np.uint8))
+        device=device and jj_recognition.gpu_ready(jj_recognition.active_model)
+        sys.exit((0 if device else 1)+(0 if len(resnet_policy.gpu_batches())==3 else 2))
     if '--check-search' in sys.argv:
         if SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure'):
             bidding.coefficients()

@@ -95,11 +95,12 @@ def test_modes():
                 app.session.history=list(history)
                 for _ in range(3):
                     app.apply(frame,remaining=(5,6),seconds=15,bottom='K73')
-                assert app.result.get()=='建议过牌' and app.events.pending['suggestions'][0]['move']=='不出'
+                assert app.result.get()=='思考中' and not app.events.pending['suggestions']
                 app.search.result(timeout=12)
                 app.apply(frame,remaining=(5,6),seconds=seconds,bottom='K73')
                 app.apply(frame,remaining=(5,6),seconds=seconds,bottom='K73')
                 assert app.result.get()==expected,app.result.get()
+                assert len(app.events.pending['suggestions'])==1
                 tr=app.search_trace
                 assert tr['disagreement'] and tr['terminal'] and tr['total']==462
                 assert dict(tr['wins'])=={'不出':362,'7 7':372,'8 8':450,'J J':148}

@@ -35,7 +35,8 @@ def corrected(texts):
 
 
 class Review:
-    def __init__(self,parent,items):
+    def __init__(self,parent,items,operation=None):
+        self.operation=operation
         self.items=items.copy()
         self.window=tk.Toplevel(parent)
         self.window.transient(parent)
@@ -94,6 +95,8 @@ class Review:
         except (OSError,ValueError) as error:
             self.status.configure(text=str(error) if isinstance(error,ValueError) else '无法保存标注')
             return
+        if self.operation:
+            self.operation('牌面复核',{'train':'确认标注','validation':'留作验证','ignore':'排除','skip':'跳过'}[action])
         self.items.pop(0)
         self.load()
 

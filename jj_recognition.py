@@ -4,14 +4,17 @@ drawing on the original frame. No control of the game or background services.
 """
 from functools import lru_cache
 from threading import Lock
+from time import perf_counter
 import cv2
 import numpy as np
 from collections import Counter
 from engine import DATA, DECK, cards, get_move_type
 from table_image import table_pixels
+from acceleration import GpuRoute
 
 LABELS = '3456789TJQKA2XD'
 net_lock=Lock()
+_accelerated={}
 active_model='cards-v6.weights'
 
 def weight_bytes(path):
@@ -25,20 +28,75 @@ def weight_bytes(path):
     return np.fromfile(path,np.uint8)
 
 
-@lru_cache(2)
-def network(model='cards-v6.weights'):
+def _load_network(model):
     cfg = np.fromfile(DATA/'cards.cfg', np.uint8)
     weights = weight_bytes(DATA/model)
     return cv2.dnn.readNetFromDarknet(cfg, weights)
 
 
+@lru_cache(2)
+def network(model='cards-v6.weights'):
+    return _load_network(model)
+
+
+def _forward(net,blob):
+    net.setInput(blob)
+    return np.vstack(net.forward(net.getUnconnectedOutLayersNames()))
+
+
+def prepare_gpu(model):
+    """Compile on a separate network so the live scanner never waits for tuning."""
+    if not cv2.ocl.haveOpenCL() or not cv2.ocl.useOpenCL():
+        return None
+    device=cv2.ocl.Device_getDefault()
+    if not device.type() & cv2.ocl.Device_TYPE_GPU:
+        return None
+    gpu=_load_network(model)
+    gpu.setPreferableTarget(cv2.dnn.DNN_TARGET_OPENCL)
+    cpu=network(model)
+    blob=np.random.default_rng(108).random((1,3,416,416),dtype=np.float32)
+    _forward(gpu,blob)
+    timings=[[],[]]
+    for _ in range(3):
+        with net_lock:
+            start=perf_counter()
+            expected=_forward(cpu,blob)
+            timings[0].append(perf_counter()-start)
+        start=perf_counter()
+        actual=_forward(gpu,blob)
+        timings[1].append(perf_counter()-start)
+        if not np.allclose(actual,expected,atol=1e-4,rtol=1e-3):
+            return None
+    if np.median(timings[1])>=.9*np.median(timings[0]):
+        return None
+    with net_lock:
+        _accelerated[model]=GpuRoute(gpu,np.median(timings[0]))
+    return device.name()
+
+
+def gpu_ready(model):
+    route=_accelerated.get(model)
+    return route is not None and route.ready()
+
+
 def yolo_detect(image, threshold=.3):
     h,w=image.shape[:2]
-    net=network(active_model)
+    model=active_model
     blob=cv2.dnn.blobFromImage(image,1/255.,(416,416),swapRB=True,crop=False)
     with net_lock:
-        net.setInput(blob)
-        output=np.vstack(net.forward(net.getUnconnectedOutLayersNames()))
+        gpu=_accelerated.get(model) if gpu_ready(model) else None
+        if gpu is not None:
+            try:
+                start=perf_counter()
+                output=_forward(gpu.model,blob)
+                gpu.observe(perf_counter()-start)
+                if not np.isfinite(output).all():
+                    raise ValueError('Invalid GPU output')
+            except (cv2.error,RuntimeError,ValueError):
+                _accelerated.pop(model,None)
+                gpu=None
+        if gpu is None:
+            output=_forward(network(model),blob)
     scores=output[:,5:].max(axis=1)
     candidates=output[scores>threshold]
     if not len(candidates):
@@ -125,6 +183,32 @@ def combine(area, template, mine):
                 and sum(a!=b for a,b in zip(predicted,template))==1):
             return predicted
     return '?'
+
+
+def revealed_bottom(table):
+    """Read the three large, separated cards during the opening reveal."""
+    # The reveal straddles both play areas. Check the card edges before
+    # running one detector on the whole strip instead of two overlapping rows.
+    for x in (500,643,786):
+        strip=table[170:292,x-10:x+10,1]
+        if strip[:,3:8].mean()+24>strip[:,13:18].mean():
+            return ''
+    hits=yolo_detect(table[134:344,465:935],.90)
+    if len(hits)!=3:
+        return ''
+    result=''
+    for (x,y,rank,_),center in zip(hits,(57,200,343)):
+        joker=rank in 'XD'
+        if abs(x-center)>9 or abs(y-(68 if joker else 41))>10:
+            return ''
+        if joker:
+            ink=table[222:247,465+x-12:465+x+12].astype(np.int16)
+            dark=ink[:,:,1]<130
+            red=ink[:,:,2]-ink[:,:,1]
+            if np.count_nonzero(dark & ((red>35) if rank=='D' else (abs(red)<20)))<40:
+                return ''
+        result+=rank
+    return result
 
 
 class RowCache:

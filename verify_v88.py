@@ -43,11 +43,12 @@ def window():
             with patch('engine.rollout',side_effect=simulate):
                 for _ in range(3):
                     app.apply((('AKQJTT887744','',''),1,'play'),seconds=15)
-                assert app.result.get()=='出 7' and app.search
+                assert app.result.get()=='思考中' and app.search and app.model_snapshot is None
                 done.set()
                 app.search.result(timeout=4)
                 app.apply((('AKQJTT887744','',''),1,'play'),seconds=14)
                 assert app.result.get()=='出 8' and app.search_trace['adopted']
+                assert [s['move'] for s in app.events.pending['suggestions']]==['8']
                 assert 'ResNet 建议    '+app.search_trace['resnet_move'] in app.report.get('1.0','end')
                 assert not any(k.startswith('cloud') for k in app.search_trace)
                 app.open_tab(2)

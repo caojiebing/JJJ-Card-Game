@@ -37,7 +37,7 @@ def test_reconnect():
             play('','','wait')
             play('4','','play')
             assert len(app.session.history)==10
-            assert app.result.get()=='出 10',app.result.get()
+            assert app.result.get()=='思考中' and app.session.message=='出 10'
             trace=app.session.decision
             assert trace['sizes']==dict(landlord=14,landlord_up=11,landlord_down=9)
             assert trace['structures']['10']==['3 4 5 6 7 8 9 10','J J J Q Q']

@@ -68,19 +68,34 @@ def prove(plan,deadline,stop):
     return None
 
 
-def must_take(info,seat,sizes):
-    """Two passes return a free lead to an enemy with exactly one card."""
+def safe_replies(info,seat,sizes):
+    """Exclude only moves that let the next enemy win in every possible deal."""
+    if seat==1 or sizes[1]!=1:
+        return None
     right,left=info.card_play_action_seq[-2:]
-    if [] not in info.legal_actions or not right or left or sizes[1]!=1:
-        return False
-    return seat!=1
+    # At landlord_up the next player is the landlord. An unplayed bottom
+    # card fixes their last rank. Otherwise use the lowest possible rank.
+    known=info.three_landlord_cards if seat==2 else ()
+    lowest=min(known or info.other_hand_cards)
+    keep=[]
+    for j,move in enumerate(info.legal_actions):
+        if move and len(move)==len(info.player_hand_cards):
+            keep.append(j)
+            continue
+        if not move and right and not left:
+            continue
+        target=move or left
+        if len(target)!=1 or target[0]>=lowest:
+            keep.append(j)
+    if not keep and right and not left:
+        # Still intercept instead of handing back a free lead.
+        keep=[j for j,m in enumerate(info.legal_actions) if m]
+    return keep if keep and len(keep)<len(info.legal_actions) else None
 
 
 def take_control(plan):
     info,seat,pools,sizes,base,values=plan
-    if not must_take(info,seat,sizes):
-        return plan
-    keep=[i for i,m in enumerate(info.legal_actions) if m]
+    keep=safe_replies(info,seat,sizes)
     if not keep:
         return plan
     restricted=copy(info)

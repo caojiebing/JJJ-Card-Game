@@ -8,6 +8,7 @@ import cv2
 import tkinter as tk
 
 import advisor
+import resnet_policy
 from engine import cards, deepen, suggest
 from endgame import evaluate
 from vision import bottom_cards, turn_seconds
@@ -20,6 +21,8 @@ def test_allocations():
         counts=(1,3,2,3,3,2,3,4,3,2,2,3,4,2)
         sizes=(20,17) if seat==1 else (17,20)
         suggest(h,[],[],seat,bar=counts,remaining=sizes,plan=plan,bottom=cards('K95'))
+        # Keep first-time ONNX loading outside the 100 ms allocation test.
+        resnet_policy.propose(plan[0][0])
         def simulate(info,position,move,right,left,*args):
             assert (len(left),len(right))==sizes
             landlord=left if position==1 else right
@@ -61,13 +64,14 @@ def test_window():
                 return '8','推演 10 组'
             with patch('advisor.deepen',side_effect=blocked) as task:
                 apply(hand,'','','play',(13,10))
-                assert app.result.get()=='出 3' and app.search is not None
-                assert app.model_snapshot['known']=='9'
-                assert len(app.model_snapshot['scores'])==5
-                assert '右家   地主上家 · 队友   10 张' in app.report.get('1.0','end')
+                assert app.result.get()=='思考中' and app.search is not None
+                assert app.model_snapshot is None
                 token=app.stop
                 apply(hand,'','','play',(13,10),3)
                 assert token.is_set() and app.result.get()=='出 3'
+                assert app.model_snapshot['known']=='9'
+                assert len(app.model_snapshot['scores'])==5
+                assert '右家   地主上家 · 队友   10 张' in app.report.get('1.0','end')
                 assert task.call_args.args[-1]==5.4
             app.cancel_search()
             app.level.set('快速')

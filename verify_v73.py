@@ -25,13 +25,17 @@ def test_recorded():
     trace={}
     pool=start_workers()
     try:
+        previous={}
+        deepen(plan,4,Event(),previous,pool=pool,profile='legacy1014')
+        assert abs(dict(previous['means'])['8 8']+.38133)<.0001
         move,note=deepen(plan,4,Event(),trace,pool=pool)
     finally:
         if pool:
             pool.shutdown(cancel_futures=True)
     assert move=='6' and trace['covered']==trace['possible']==171
     assert trace['pairs']==11 and trace['reason']=='small_gain'
-    assert abs(dict(trace['means'])['8 8']+.38133)<.0001
+    assert trace['terminal'] and dict(trace['wins'])['8 8']==4
+    assert dict(trace['wins'])['6']==62
 
     # Even a misleadingly strong first batch must not override the model.
     calls=[]

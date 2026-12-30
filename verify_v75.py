@@ -42,7 +42,7 @@ def verify():
                 app.apply(frame,remaining=(4,None),bottom='J74',seconds=seconds)
         try:
             observe()
-            assert app.search and app.result.get()==app.session.message and app.headline.get().startswith('出')
+            assert app.search and app.result.get()==app.headline.get()=='思考中'
             assert '4张' in app.seats[0].cget('text') and '约12' in app.seats[2].cget('text')
             token=app.stop
             app.apply((('?','',''),1,'play'))

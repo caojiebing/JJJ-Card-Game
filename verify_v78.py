@@ -34,7 +34,7 @@ def verify():
                 ready.clear()
                 with patch('advisor.deepen',side_effect=simulate) as task:
                     start(level,15)
-                    assert app.result.get()=='出 3 5 5 5' and app.events.pending['suggestions'][0]['move']=='3 5 5 5'
+                    assert app.result.get()=='思考中' and not app.events.pending['suggestions']
                     ready.set()
                     app.search.result(timeout=4)
                     observe(12)
@@ -44,12 +44,14 @@ def verify():
             ready.clear()
             with patch('advisor.deepen',side_effect=simulate):
                 start(4,10)
-                assert app.progress.get()=='初评 · 最多 3.5 秒'
+                assert app.progress.get()=='最多 3.5 秒' and app.result.get()=='思考中'
                 token=app.stop
                 observe(6)
                 assert token.is_set() and app.result.get()=='出 3 5 5 5'
                 ready.set()
                 app.check_search(token)
+                observe(12)
+                assert len(app.events.pending['suggestions'])==1
                 assert app.search is None
             with patch('advisor.deepen',side_effect=RuntimeError('test')),patch('advisor.logging.exception') as log:
                 start(4,15)

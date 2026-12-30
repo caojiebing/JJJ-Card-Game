@@ -238,6 +238,38 @@ with np.load(DATA/'turn_clock.npz') as clock:
     clock_masks=np.concatenate(([one],clock_masks))
 
 
+def _digit_shape(mask):
+    x,y,w,h=cv2.boundingRect(mask)
+    return cv2.resize(mask[y:y+h,x:x+w].astype(np.float32),(18,30),interpolation=cv2.INTER_AREA)
+
+
+# The zero comes from 10. Keep the original whole-clock templates for 1–15.
+_digits=np.stack([_digit_shape(clock_masks[9,:,20:])]+[_digit_shape(m) for m in clock_masks[:9]])
+
+
+def _read_digits(tile):
+    # Match isolated glyphs so that 25 cannot be read as a cropped 5.
+    boxes=sorted((x,y,w,h) for x,y,w,h,n in cv2.connectedComponentsWithStats(tile)[2][1:].tolist()
+                 if 24<=h<=37 and 6<=w<=24 and 70<=n<=535 and 0<y<len(tile)-h)
+    if len(boxes) not in (1,2):
+        return None
+    x,y,w,h=boxes[0]
+    if len(boxes)==2:
+        a,b,c,d=boxes[1]
+        if abs(y-b)>4 or abs(h-d)>4 or not 0<=a-x-w<=14:
+            return None
+    value=0
+    for x,y,w,h in boxes:
+        glyph=_digit_shape(tile[y:y+h,x:x+w])
+        scores=2*(_digits*glyph).sum(axis=(1,2))/((_digits**2).sum(axis=(1,2))+(glyph**2).sum())
+        rank=int(scores.argmax())
+        if (scores[rank]<.82 or scores[rank]-np.partition(scores,-2)[-2]<.035
+                or (rank==1)!=(w/h<.46) or (not value and not rank)):
+            return None
+        value=value*10+rank
+    return value if 1<=value<=30 else None
+
+
 def turn_seconds(table):
     if len(table)<745:
         return None
@@ -247,12 +279,11 @@ def turn_seconds(table):
     if peak<100:
         return None
     tile=(green>min(180,peak*.74)).astype(np.uint8)
-    direct=_clock_value(tile)
-    if direct is not None:
-        return direct
-    # Allow small shifts from window scaling, with stricter match criteria.
     wide=(table[434:496,522:606,1]>min(180,peak*.74)).astype(np.uint8)
-    return _clock_value(wide,.88,.05)
+    digits=_read_digits((table[434:496,522:606,1]>peak*.86).astype(np.uint8)) or _read_digits(wide)
+    if digits and digits>15:
+        return digits
+    return _clock_value(tile) or _clock_value(wide,.88,.05) or digits
 
 
 def _clock_value(tile,threshold=.84,margin=.035):
@@ -267,6 +298,28 @@ def bottom_cards(table):
     """Read the three public cards only. The neighboring counter is never read."""
     if len(table)<745:
         return ''
+    fixed=_bottom_tiles(table)
+    if fixed:
+        return fixed
+    # Window scaling can move all three indices together. Only accept a
+    # complete, aligned row of rank glyphs in the public card strip.
+    strip=table[7:64,330:482,1]
+    peak=np.percentile(strip,95)
+    if peak<135:
+        return ''
+    mask=(strip<peak*.64).astype(np.uint8)
+    boxes=sorted((x,y,w,h) for x,y,w,h,n in cv2.connectedComponentsWithStats(mask)[2][1:].tolist()
+                 if 10<=w<=24 and 20<=h<=29 and n>=65 and 0<y<len(strip)-h and 0<x<strip.shape[1]-w)
+    if len(boxes)!=3 or max(y for x,y,w,h in boxes)-min(y for x,y,w,h in boxes)>3:
+        return ''
+    centers=[x+w/2 for x,y,w,h in boxes]
+    if not all(38<=gap<=49 for gap in np.diff(centers)):
+        return ''
+    ranks=''.join(identify(mask[y:y+h,x:x+w]*255,False) for x,y,w,h in boxes)
+    return '' if any(r in '?DX' for r in ranks) else ranks
+
+
+def _bottom_tiles(table):
     result=''
     for x in (352,396,439):
         tile=table[22:50,x+1:x+26,1]

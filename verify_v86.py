@@ -49,14 +49,18 @@ def benchmark(workers=None):
     plans=list(positions())
     pool=ProcessPoolExecutor(workers,initializer=e._warm_models) if workers else e.start_workers()
     try:
-        e.deepen(plans[0],1,Event(),{},pool=pool)
+        e.deepen(plans[-1],1,Event(),{},pool=pool)
         for plan in plans:
             for level in range(1,5):
                 t={}
                 start=perf_counter()
                 result=e.deepen(plan,level,Event(),t,pool=pool)
                 elapsed=perf_counter()-start
-                assert elapsed<e.LEVELS[level][1]+.35 and t['trials']>=24,t
+                assert elapsed<e.LEVELS[level][1]+.35,t
+                if t['reason']=='agreement':
+                    assert result[0]==t['resnet_move']==t['base'] and t['trials']==0,t
+                else:
+                    assert t['trials']>=24,t
                 print(plan[1],level,round(elapsed,3),t.get('trials'),
                       result[0],t['reason'],flush=True)
     finally:
