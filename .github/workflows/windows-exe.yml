@@ -3,6 +3,11 @@ name: Build Windows EXE
 on:
   push:
     branches: ['feat/fpdou']
+    paths-ignore:
+      - '.github/workflows/fpdou-*.yml'
+      - 'audit_fpdou.py'
+      - 'duplicate_benchmark.py'
+      - '*.md'
   workflow_dispatch:
 
 permissions:

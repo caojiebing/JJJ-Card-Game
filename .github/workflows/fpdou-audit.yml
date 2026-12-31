@@ -29,8 +29,8 @@ jobs:
           for page in PdfReader('paper.pdf').pages:
               lines=page.extract_text().splitlines()
               for i,line in enumerate(lines):
-                  if any(k in line.lower() for k in ('10,000','10000','duplicate','github.com','drive.google','win rate (','evaluation protocol','paired game')):
-                      print('::notice::'+' '.join(lines[max(0,i-1):i+2])[:400].replace('%','%25'))
+                  if any(k in line.lower() for k in ('each pair of methods','1 fpdou','score distribution','expectation of','model selection','evaluation metric')):
+                      print('::notice::'+' '.join(lines[max(0,i-1):i+6])[:650].replace('%','%25'))
           PY
       - name: Check reference sources and checkpoint identities
         if: always()
@@ -39,11 +39,17 @@ jobs:
           gdown 12NyPl7aOivItoPMnNei2A-F0KMHVsa-U -O reference.zip
           python - <<'PY'
           import hashlib, zipfile
+          import pathlib
+          print('::notice::archive',hashlib.sha256(pathlib.Path('reference.zip').read_bytes()).hexdigest())
           with zipfile.ZipFile('reference.zip') as z:
               for name in z.namelist():
-                  if name.endswith(('env/env.py','env/game.py','evaluation/deep_agent.py','dmc/models.py','_weights.ckpt')) and not name.startswith('__MACOSX'):
-                      data=z.read(name)
-                      print('::notice::',name,hashlib.sha256(data).hexdigest())
-                      if name.endswith('.py'):
-                          print('::notice::',' '.join(line.strip() for line in data.decode().splitlines() if line.startswith(('import ','from ','def ','class ')))[:1500])
+                  if name.startswith('fpdou/fpdou/') and name.endswith('.py'):
+                      data=z.read(name).decode()
+                      if name.endswith('/env/env.py'):
+                          part=data.split('def get_obs2d(')[1].split('def _get_one_hot')[0]
+                          print('::notice::',' '.join(part.split())[:3100])
+                      if name.endswith('/evaluation/deep_agent.py'):
+                          print('::notice::',' '.join(data.split())[:2200])
+                      if 'distribution' in name.lower() or 'class Model' in data:
+                          print('::notice::',name, ' '.join(line for line in data.splitlines() if line.startswith(('from ','import ','def ','class ')))[:600])
           PY
