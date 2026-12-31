@@ -1,7 +1,7 @@
 """Bounded double-dummy analysis of late JJ positions using DouZero's rules."""
 from collections import Counter
 from functools import lru_cache
-from itertools import combinations
+from math import comb
 from time import perf_counter
 
 from douzero.env.game import GameEnv
@@ -9,12 +9,22 @@ from douzero.env.game import GameEnv
 
 def deals(pool, right_size):
     """Seats are self, right, left. Count physical splits, including duplicate ranks."""
-    splits=Counter(tuple(pool[i] for i in indices)
-                   for indices in combinations(range(len(pool)),right_size))
-    counts=Counter(pool)
-    for right,weight in splits.items():
-        left=tuple(sorted((counts-Counter(right)).elements()))
-        yield right,left,weight
+    # Enumerate rank counts once instead of materializing C(n,k) physical
+    # deals. Descending counts keep the original combinations order.
+    groups=sorted(Counter(pool).items())
+
+    def split(i,need,remaining,right,left,weight):
+        if need<0 or need>remaining:
+            return
+        if not remaining:
+            yield right,left,weight
+            return
+        rank,n=groups[i]
+        for take in range(min(need,n),max(0,need-remaining+n)-1,-1):
+            yield from split(i+1,need-take,remaining-n,right+(rank,)*take,
+                             left+(rank,)*(n-take),weight*comb(n,take))
+
+    yield from split(0,right_size,len(pool),(),(),1)
 
 
 def allocations(pools,right_size,seat,known):

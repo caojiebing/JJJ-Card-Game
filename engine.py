@@ -1,4 +1,5 @@
 from collections import Counter, deque
+from copy import copy
 from concurrent.futures import ProcessPoolExecutor, BrokenExecutor, wait
 from threading import Event
 import os
@@ -173,7 +174,8 @@ def safe_finish(hand, moves, unseen, bar):
 
 def late_pools(unseen, bar, sizes, limit=8):
     """Reject missing, contradictory or incomplete rank counts."""
-    if not sizes or not bar or len(bar)!=14 or None in bar or min(sizes)<1:
+    if (not sizes or len(sizes)!=2 or not bar or len(bar)!=14
+            or any(not isinstance(n,(int,np.integer)) for n in (*sizes,*bar)) or min(sizes)<1):
         return ()
     if sum(sizes)!=sum(bar) or sum(bar)>limit:
         return ()
@@ -229,6 +231,18 @@ def blended_scores(info, bottom=None):
     return (fpdou_policy.scores(info,bottom)+np.clip(wp,-1,1))*.5
 
 
+def average_observations(info,score):
+    pools=getattr(info,'joker_pools',())
+    if not pools:
+        return score(info)
+    values=[]
+    for pool in pools:
+        view=copy(info)
+        view.other_hand_cards=list(pool)
+        values.append(score(view))
+    return np.mean(values,axis=0)
+
+
 def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False, blend=False):
     # Clockwise play: self, right, left. A visible left play takes precedence.
     if not 1<=len(hand)<=20 or Counter(hand+left+right)-DECK:
@@ -257,13 +271,19 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
     if seen-DECK:
         raise HistoryConflict('牌局记录不一致')
     unseen=DECK-seen
-    info.other_hand_cards = sorted(remaining_cards(unseen,bar).elements())
     info.num_cards_left_dict = {r:(20 if r=='landlord' else 17)-len(m)
                                 for r,m in info.played_cards.items()}
     info.num_cards_left_dict[role] = len(hand)
-    reliable=bool(remaining and bar and len(bar)==14 and None not in bar
-                  and sum(remaining)==sum(bar)
-                  and all(0<n<=info.num_cards_left_dict[p] for p,n in zip((L,R),remaining)))
+    # A matching total cannot validate a fifth copy of a rank. Use the
+    # very same physical pools for scoring, tactical proofs and search.
+    pools=late_pools(unseen,bar,remaining,limit=37)
+    reliable=bool(pools and all(n<=info.num_cards_left_dict[p]
+                                for p,n in zip((L,R),remaining)))
+    if not reliable and remaining and bar and len(bar)==14:
+        if trace is not None:
+            trace['counter_conflict']=True
+        bar=None
+    info.other_hand_cards=sorted(remaining_cards(unseen,bar).elements())
     if reliable:
         info.num_cards_left_dict[L],info.num_cards_left_dict[R]=remaining
     if min(info.num_cards_left_dict.values())<=0:
@@ -276,10 +296,21 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
     # Only cards not yet accounted for by landlord plays are guaranteed.
     known=Counter(bottom)-Counter(info.played_cards['landlord'])
     available=Counter(info.other_hand_cards) if seat else Counter(hand)
-    if known-available or sum(known.values())>info.num_cards_left_dict['landlord']:
+    compatible=tuple(pool for pool in pools if not known-Counter(pool)) if seat and known else pools
+    if (known-available or sum(known.values())>info.num_cards_left_dict['landlord']
+            or (reliable and not compatible)):
         if trace is not None:
             trace['bottom_conflict']=True
         known.clear()
+    elif reliable:
+        pools=compatible
+    if reliable and len(pools)==1:
+        info.other_hand_cards=list(pools[0])
+    if reliable and len(pools)>1:
+        # One unknown joker is a mixture of two legal observations.
+        info.joker_pools=pools
+    if trace is not None and reliable:
+        trace.update(unseen=show(info.other_hand_cards),joker_ambiguous=len(pools)>1)
     # The landlord also sees the bottom cards, but they must never be
     # subtracted from the two farmers' pool when sampling hidden hands.
     info.public_bottom=sorted(known.elements()) if reliable else []
@@ -302,18 +333,15 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
     # Left is landlord, right is our partner and acts immediately after us.
     # Only bypass scoring if every possible last card can finish before landlord.
     if seat==1 and reliable and remaining[1]==1:
-        pools=late_pools(unseen,bar,remaining,limit=21)
-        if pools:
-            lowest=min(min(pool) for pool in pools)
-            passing=(right and not left) or (len(left)==1 and left[0]<lowest)
-            feed=next((m for m in info.legal_actions if len(m)==1 and m[0]<lowest),None)
-            if passing or feed:
-                if trace is not None:
-                    trace.update(reason='partner_finish',
-                                 legal_moves=[show(m) or '不出' for m in info.legal_actions])
-                return '不出' if passing else show(feed)
+        lowest=min(min(pool) for pool in pools)
+        passing=(right and not left) or (len(left)==1 and left[0]<lowest)
+        feed=next((m for m in info.legal_actions if len(m)==1 and m[0]<lowest),None)
+        if passing or feed:
+            if trace is not None:
+                trace.update(reason='partner_finish',
+                             legal_moves=[show(m) or '不出' for m in info.legal_actions])
+            return '不出' if passing else show(feed)
     if reliable and seat and remaining[2-seat]<=3 and sum(remaining)<=10:
-        pools=late_pools(unseen,bar,remaining,limit=10)
         feed=cooperation.finish_feed(info,seat,pools,remaining)
         if feed is not None:
             if trace is not None:
@@ -321,7 +349,7 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
                              legal_moves=[show(m) or '不出' for m in info.legal_actions])
             return show(feed) or '不出'
     scorer=blended_scores if blend else fpdou_policy.scores
-    values=scorer(info, sorted(known.elements()))
+    values=average_observations(info,lambda state: scorer(state,sorted(known.elements())))
     idx = int(np.argmax(values))
     moves=info.legal_actions
     if len(info.last_move)==1 and len(moves[idx])<=1:
@@ -369,21 +397,15 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
             trace['forced_control']=True
     small=reliable and len(hand)+sum(remaining)<=15 and sum(remaining)<=8
     if plan is not None and reliable and len(moves)>1:
-        pools=late_pools(unseen,bar,remaining,limit=37)
-        if info.three_landlord_cards:
-            pools=tuple(p for p in pools if not known-Counter(p))
-        if pools:
-            plan.append((info,seat,pools,tuple(remaining),idx,values))
+        plan.append((info,seat,pools,tuple(remaining),idx,values))
     elif small and len(moves)>1 and not intercept:
-        pools=late_pools(unseen,bar,remaining)
-        if pools:
-            result=evaluate(hand,moves,seat,left,right,pools,remaining[1],known=tuple(info.three_landlord_cards))
-            if result:
-                wins,_=result
-                if max(wins)>wins[idx]:
-                    idx=max(range(len(moves)),key=lambda j:(wins[j],values[j]))
-                    if trace is not None:
-                        trace['reason']='endgame'
+        result=evaluate(hand,moves,seat,left,right,pools,remaining[1],known=tuple(info.three_landlord_cards))
+        if result:
+            wins,_=result
+            if max(wins)>wins[idx]:
+                idx=max(range(len(moves)),key=lambda j:(wins[j],values[j]))
+                if trace is not None:
+                    trace['reason']='endgame'
     if trace is not None:
         top=list(map(int,np.argsort(-values,kind='stable')[:5]))
         if idx not in top:
@@ -1187,7 +1209,13 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',s
     challenger=None
     if not terminal and not stop.is_set() and perf_counter()<deadline:
         try:
-            nominations=resnet_policy.ranked(info) if dual else [resnet_policy.propose(info)]
+            if getattr(info,'joker_pools',()):
+                seq=info.card_play_action_seq
+                start=next((i for i,m in enumerate(seq) if m),len(seq))
+                predictions=average_observations(info,lambda state: resnet_policy.predict(state,seq[start:]))
+                nominations=np.argsort(-predictions,kind='stable')[:3 if dual else 1].tolist()
+            else:
+                nominations=resnet_policy.ranked(info) if dual else [resnet_policy.propose(info)]
             challenger=nominations[0]
             if dual and challenger==base:
                 nominations=nominations[:1]

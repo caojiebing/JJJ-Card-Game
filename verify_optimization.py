@@ -58,8 +58,44 @@ def feeds():
     assert test(2,'56K','33339',(1,4),'333') is None
 
 
+def counters():
+    from verify_endgame import counts
+    trace={}
+    plan=[]
+    hand=e.cards('47TQK2')
+    e.suggest(hand,[],[],0,bar=counts(e.cards('4444')),remaining=(2,2),trace=trace,plan=plan)
+    assert not plan and not trace['reliable'] and trace['counter_conflict']
+    assert not e.late_pools(e.DECK,counts([3]),(None,1))
+    seen=[]
+    def score(info,bottom):
+        seen.append(tuple(info.other_hand_cards))
+        return e.np.full(len(info.legal_actions),float(30 in info.other_hand_cards))
+    with patch.object(e.fpdou_policy,'scores',side_effect=score):
+        e.suggest(hand,[],[],0,bar=counts(e.cards('X567')),remaining=(2,2),trace=trace,plan=plan)
+        assert seen==[(5,6,7,20),(5,6,7,30)]
+        assert trace['joker_ambiguous'] and all(v==.5 for _,v in trace['all_scores'])
+        seen.clear()
+        e.suggest(hand,[],[],1,bar=counts(e.cards('X567')),remaining=(2,2),
+                  bottom=[20],trace=trace,plan=[])
+        assert seen==[(5,6,7,20)] and not trace['joker_ambiguous']
+
+
+def splits():
+    from collections import Counter
+    from itertools import combinations
+    from endgame import deals
+    for pool in [(),(3,3,4),(3,3,3,3,4,4,5,6,7),tuple(range(3,11))]:
+        for n in range(len(pool)+1):
+            expected=Counter(combinations(pool,n))
+            actual=list(deals(pool,n))
+            assert [(r,w) for r,l,w in actual]==list(expected.items())
+            assert all(sorted(r+l)==list(pool) for r,l,w in actual)
+
+
 if __name__=='__main__':
     profiles()
     check_replies()
     feeds()
+    counters()
+    splits()
     print('Policy checks OK')
