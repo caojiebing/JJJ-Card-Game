@@ -8,7 +8,7 @@
 
 | 启动文件 | 源码参数 | 影响范围 |
 |---|---|---|
-| `JJAdvisor-v10.16-FPDou-test.exe` | 无（EXE） | 默认纯 FPDou WP，保留原叫分规则、识牌、记牌和日志 |
+| `JJAdvisor-v10.17-FPDou-test.exe` | 无（EXE） | 默认纯 FPDou WP，保留原叫分规则、识牌、记牌和日志 |
 | `classic.cmd` | `--classic-search` | 经典推演，沿用之前的 EXE 默认策略 |
 | `pure.cmd` | `--pure-fpdou` | 纯 FPDou WP，取原模型最高分合法动作，禁用选牌规则、融合和后台推演，保留叫分、画面核对与日志 |
 | `role.cmd` | `--role-wp` | 地主取 FPDou 与 DouZero WP 各 50%，农民沿用 FPDou |
@@ -17,6 +17,14 @@
 | `combined.cmd` | `--role-wp --verified-search --bid-wp` | 同时启用以上三项，用于联合试验 |
 
 直接从源码运行 `python advisor.py` 仍用经典推演，使用 `python advisor.py --pure-fpdou` 可复现 EXE 双击效果。所有模式都检查余牌张数和点数上限。纯模型模式跳过队友收尾捷径，只有一个合法动作时直接使用它。额外参数包括全角色融合 `--blend-wp`、偏向高分的 `--bid-points`、已有叫分时提高加叫门槛的 `--bid-guarded` 和原有叫分规则 `--bid-legacy`。每类只选一项。融合前将 DouZero 分数限制到 [-1, 1]。
+
+### V10.17 叫分前识牌
+
+发牌后，助手会在地主身份确定前显示手牌和张数。请保留完整的游戏窗口，避免助手遮住按钮和手牌。
+
+- 识别到稳定的 17 张手牌、尚未确认可叫分数时，显示「叫分参考」。例如「最多 2 分」表示已有玩家叫到 2 分或更高时应不叫。参考值不计入正式叫分记录。
+- 识别到「不叫、1 分、2 分、3 分」按钮及其可用状态后，助手根据最低可叫分数显示「建议叫地主」或「建议不叫地主」。只有手牌和按钮连续两帧一致才给正式建议。出牌仍使用纯 FPDou。
+- `python verify_auction.py` 用合成牌桌测试按钮位置变化、窗口缩放和模板漏读。Windows 构建还会检查主窗口显示的手牌与叫分建议。
 
 ### V10.16 实战与复盘
 
@@ -63,7 +71,7 @@ F11 标记胜负，导出操作记录后执行 `python train_loss_mix.py 操作�
 
 工具只读取画面、不模拟点击、不修改游戏进程，也不注入任何游戏内存。
 
-> 当前版本 V10.16 · FPDou
+> 当前版本 V10.17 · FPDou
 
 ### 导出操作记录
 
@@ -259,7 +267,7 @@ python -m pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging win
 pyinstaller JJAdvisor-v10.15.spec
 ```
 
-产物为 `dist\JJAdvisor-v10.16-FPDou-test.exe`，内置模型、ONNX Runtime、OpenVINO GPU 运行库与许可文件，目标机器无需 Python 环境。`--check-ocr` 检查本机中文 OCR 能否执行。`--check-search` 自检两套识牌权重和当前出牌模式，退出码 0 表示通过。`--check-gpu` 独立检查硬件适配，0 表示两条路径均可用，1 表示识牌使用 CPU，2 表示至少一个角色未启用 GPU，3 表示两项同时出现。CPU 回退不影响正常启动。
+产物为 `dist\JJAdvisor-v10.17-FPDou-test.exe`，内置模型、ONNX Runtime、OpenVINO GPU 运行库与许可文件，目标机器无需 Python 环境。`--check-ocr` 检查本机中文 OCR 能否执行。`--check-search` 自检两套识牌权重和当前出牌模式，退出码 0 表示通过。`--check-gpu` 独立检查硬件适配，0 表示两条路径均可用，1 表示识牌使用 CPU，2 表示至少一个角色未启用 GPU，3 表示两项同时出现。CPU 回退不影响正常启动。
 
 ## 目录结构
 

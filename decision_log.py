@@ -15,7 +15,7 @@ from time import monotonic
 from engine import cards, show, get_move_type
 from win_report import add_reports
 
-VERSION='10.16'
+VERSION='10.17'
 RESULTS={'win':'胜','loss':'负',None:'未标记'}
 
 

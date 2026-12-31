@@ -89,7 +89,13 @@ def read_frame(image,templates,cache=None):
             if (hand==templates[0] and '?' not in hand and not Counter(cards(hand+reveal))-DECK
                     and (not bottom or cards(bottom)==cards(reveal))):
                 return ((hand,'',''),seat,state),reveal
-    values=recognize(image,templates,seat,cache,bidding=state.startswith('bid'))
+    # Unknown buttons should not prevent reading a dealt hand. Avoid
+    # running the detector continuously on an empty lobby.
+    waiting=seat<0 and state=='wait' and len(image)>=745 and not any(templates[1:])
+    hand_visible=waiting and (bool(templates[0]) or np.mean(image[-210:-120,180:1220,1]>175)>.45)
+    values=recognize(image,templates,seat,cache,bidding=state.startswith('bid') or hand_visible)
+    if waiting and len(values[0])==17:
+        bottom=bottom_cards(image)
     return (values,seat,state),bottom
 
 
@@ -327,12 +333,14 @@ class Advisor:
         history=self.history+self.trail.build(self.last,(hand,*moves),self.last_sizes)
         self.counter.record(self.seat,history,(hand,*moves),remaining,self.gaps)
 
-    def update(self, frame, bar=None, remaining=None, *, instant=False, trace=None, executor=None):
+    def update(self, frame, bar=None, remaining=None, *, instant=False, trace=None, executor=None, preview_bid=False):
         values,seat,state=frame
         if self.pending_score and self.last_frame!=frame:
             self.cancel_score()
         hand,left,right=values
-        if state.startswith('bid'):
+        preview=(preview_bid and state=='wait' and self.seat<0 and seat<0
+                 and len(hand)==17 and not left and not right)
+        if state.startswith('bid') or preview:
             if self.seat>=0:
                 self.reset()
             if len(hand)!=17 or '?' in hand:
@@ -342,13 +350,19 @@ class Advisor:
                 self.previous=frame
                 return '识别中'
             try:
-                minimum=int(state[-1])
+                minimum=1 if preview else int(state[-1])
                 policy=BID_POLICY or ('points' if SEARCH_PROFILE in ('points','control','planning','tempo','team','secure')
                                       else 'wp' if SEARCH_PROFILE=='combined' else 'legacy')
                 score=bidding.choose(cards(hand),minimum,policy,trace)
             except ValueError:
                 self.previous=None
                 return '请核对叫分手牌'
+            if preview:
+                # The enabled floor is unknown. Do not log this as a turn
+                # or imply that the player can still bid this amount.
+                if trace is not None:
+                    trace['bid_preview']=score
+                return f'叫分参考 · 最多 {score} 分' if score else '叫分参考 · 不叫地主'
             if trace is not None:
                 trace.update(bid_minimum=minimum,bid_suggestion=score)
             return f'建议叫 {score} 分' if score else '建议不叫'
@@ -785,6 +799,10 @@ class Window:
         (hand,left,right),seat,state=frame
         if seat<0 or not hand or state=='settled':
             self.clear_table()
+            if seat<0 and hand and '?' not in hand and state!='settled':
+                ranks=cards(hand)
+                self.context.set('手牌  '+show(reversed(ranks)).replace(' ',''))
+                self.seats[1].configure(text=f'我 · {len(ranks)} 张')
             return
         digits=self.confirmed_digits or (None,None)
         sizes=self.counter.sizes if not manual else None
@@ -2006,7 +2024,8 @@ class Window:
         prior_seat=self.session.seat
         started=perf_counter()
         quick=self.session.update(frame,remaining=confirmed,instant=self.live or not PURE,trace=trace,
-                                  executor=self.analysis if self.live and PURE else None)
+                                  executor=self.analysis if self.live and PURE else None,
+                                  preview_bid=not bottom and self.confirmed_seat<0)
         if self.live:
             trace.update(level=self.selected_level(),profile=SEARCH_PROFILE,clock_used=seconds,
                          model=Path(jj_recognition.active_model).name,
@@ -2077,6 +2096,9 @@ class Window:
             self.status.set(f'第{len(self.session.history)+1}轮 · {source}')
         if state.startswith('bid'):
             self.status.set(('可叫 1–3 分','可叫 2–3 分','仅可叫 3 分')[int(state[-1])-1])
+        elif 'bid_preview' in trace:
+            self.status.set('待确认可叫分数')
+            self.progress.set('已叫到上限就不叫' if trace['bid_preview'] else '等待叫分按钮')
         self.render()
         self.table_info(frame)
         if self.live and state=='play' and seconds is not None and seconds<=5:

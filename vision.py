@@ -127,6 +127,40 @@ def landlord(image):
     seat=int(np.argmax(hats))
     return seat if sorted(hats)[-2]<500 and hats[seat]>850 and cap_centers[seat]>200 else -1
 
+BID_STATES={('gold','gold'):'bid1',('grey','gold'):'bid2',('grey','grey'):'bid3'}
+
+
+def shifted_bid_row(a):
+    """Locate four aligned auction buttons when text or scaling hides a probe."""
+    # Coordinates relative to the bottom also cover a clipped title bar.
+    band=a[-426:-230,95:1305].astype(np.int16)
+    b,g,r=cv2.split(band)
+    red=(r>135)&(r-g>80)&(r-b>80)&(g<100)
+    if np.count_nonzero(red[:,:340])<1500:
+        return
+    gold=(r>145)&(g>75)&(r-g>16)&(g-b>34)&(r-b>88)&~red
+    low=np.minimum(np.minimum(b,g),r)
+    high=np.maximum(np.maximum(b,g),r)
+    grey=(low>60)&(high<228)&(high-low<23)
+    # Red and gold can overlap near orange edges. Count only distinct
+    # components of the right size, with a substantial solid interior.
+    boxes=[]
+    for color,mask in (('red',red),('gold',gold),('grey',grey)):
+        solid=cv2.morphologyEx(mask.astype(np.uint8),cv2.MORPH_CLOSE,np.ones((7,11),np.uint8))
+        for x,y,w,h,n in cv2.connectedComponentsWithStats(solid)[2][1:]:
+            if 105<=w<=255 and 35<=h<=118 and n>.50*w*h and mask[y:y+h,x:x+w].mean()>.38:
+                boxes.append((x+w/2,y+h/2,w,h,color))
+    boxes.sort()
+    if len(boxes)!=4 or boxes[0][4]!='red' or boxes[-1][4]!='gold':
+        return
+    xs,ys,widths,heights,colors=zip(*boxes)
+    spacing=np.diff(xs)
+    if (min(spacing)<185 or max(spacing)>310 or np.ptp(spacing)>32
+            or np.ptp(ys)>14 or np.ptp(widths)>65 or np.ptp(heights)>30):
+        return
+    return BID_STATES.get(colors[1:3])
+
+
 def turn_state(image):
     """Match the local countdown and button row, independent of card animations."""
     a=table_pixels(image)
@@ -148,9 +182,11 @@ def turn_state(image):
     blue,green,red=np.median(a[440:482,225:255],axis=(0,1))
     if red>145 and max(blue,green)<60 and button(1000)=='gold':
         offers=(button(492),button(754))
-        bidding={('gold','gold'):'bid1',('grey','gold'):'bid2',('grey','grey'):'bid3'}
-        if offers in bidding:
-            return bidding[offers]
+        if offers in BID_STATES:
+            return BID_STATES[offers]
+    shifted=shifted_bid_row(a)
+    if shifted:
+        return shifted
     if button(534) not in ('gold','red'):
         # The centered teal replay button with white text belongs to settlement.
         replay=a[-142:-71,575:826].astype(np.int16)

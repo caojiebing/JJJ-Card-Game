@@ -38,7 +38,7 @@ jobs:
 
       - name: Check offline decision policies
         run: |
-          foreach ($test in 'verify_strategy.py','verify_endgame.py','verify_fpdou.py','verify_optimization.py','verify_observation.py','verify_live_fpdou.py','verify_v1015.py') {
+          foreach ($test in 'verify_strategy.py','verify_endgame.py','verify_fpdou.py','verify_optimization.py','verify_observation.py','verify_live_fpdou.py','verify_auction.py','verify_v1015.py') {
             python $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

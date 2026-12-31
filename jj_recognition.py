@@ -111,7 +111,7 @@ def yolo_detect(image, threshold=.3):
                    LABELS[ids[i]],round(confidences[i],3)) for i in keep)
 
 
-def combine(area, template, mine):
+def combine(area, template, mine, *, auction=False):
     low,high=(43,168) if mine else (34,106)
     raw=yolo_detect(area,.46)
     hits=[hit for hit in raw if low<=hit[1]<=high]
@@ -165,6 +165,28 @@ def combine(area, template, mine):
             return predicted
     if predicted==template:
         return predicted
+    if auction and max(len(template),len(predicted))>=12 and len(predicted)<=17:
+        # Scaling can hide a rank from either reader. A tighter crop raises
+        # the detector resolution. Require all 17 ranks to be corroborated.
+        shifted=yolo_detect(area[35:265],.55)
+        second=[q for q in shifted if low<=q[1]+35<=high]
+        check=''.join(q[2] for q in second)
+        if len(check)==17:
+            if check==template:
+                return check
+            it=iter(check)
+            compatible=all(c in it for c in template.replace('?',''))
+            if compatible and all(any(abs(x-u)<=12 and rank==other
+                                       for u,_,other,_ in second) for x,_,rank,_ in hits):
+                if predicted==check:
+                    return check
+                # With an empty template, require a second complete read.
+                if not template and len(hits)>=12:
+                    third=yolo_detect(area[25:275],.45)
+                    if ''.join(q[2] for q in third if low<=q[1]+25<=high)==check:
+                        return check
+        if not template:
+            return '?'
     # Reject ambiguous substitutions. Accept extra high-confidence ranks only
     # if the other reader agrees on the rest of the row, in order.
     if hits and min(hit[3] for hit in hits)>=.87:
@@ -216,13 +238,13 @@ class RowCache:
     def __init__(self):
         self.rows={}
 
-    def read(self,index,area,template):
-        key=(active_model,template)
+    def read(self,index,area,template,auction=False):
+        key=(active_model,template,auction)
         previous=self.rows.get(index)
         if previous and previous[0]==key and previous[1].shape==area.shape:
             if cv2.norm(previous[1],area,cv2.NORM_INF)==0:
                 return previous[2]
-        result=combine(area,template,index==0)
+        result=combine(area,template,index==0,auction=auction)
         if key[0]==active_model:
             self.rows[index]=(key,area.copy(),result)
         return result
@@ -230,12 +252,13 @@ class RowCache:
 
 def recognize(image, templates, seat, cache=None, *, bidding=False):
     a=table_pixels(image)
-    if len(a)<745 or (not templates[0] and seat<0):
+    if len(a)<745 or (not templates[0] and seat<0 and not bidding):
         return ('','','')
     def decode(index,area):
+        auction=bidding and seat<0 and index==0
         if cache is not None:
-            return cache.read(index,area,templates[index])
-        return combine(area,templates[index],index==0)
+            return cache.read(index,area,templates[index],auction)
+        return combine(area,templates[index],index==0,auction=auction)
     hand=decode(0,a[-300:])
     if not hand:
         return ('','','')
