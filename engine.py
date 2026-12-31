@@ -312,6 +312,14 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
                     trace.update(reason='partner_finish',
                                  legal_moves=[show(m) or '不出' for m in info.legal_actions])
                 return '不出' if passing else show(feed)
+    if reliable and seat and remaining[2-seat]<=3 and sum(remaining)<=10:
+        pools=late_pools(unseen,bar,remaining,limit=10)
+        feed=cooperation.finish_feed(info,seat,pools,remaining)
+        if feed is not None:
+            if trace is not None:
+                trace.update(reason='partner_finish',
+                             legal_moves=[show(m) or '不出' for m in info.legal_actions])
+            return show(feed) or '不出'
     scorer=blended_scores if blend else fpdou_policy.scores
     values=scorer(info, sorted(known.elements()))
     idx = int(np.argmax(values))

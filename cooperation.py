@@ -1,6 +1,6 @@
 """Public opponent tendencies and paired farmer handoffs."""
 from douzero.env.game import bombs
-from endgame import legal, remove
+from endgame import allocations, legal, remove
 
 
 def tendencies(info,seat,roles):
@@ -88,3 +88,37 @@ def focus(choices,totals,squared,n,moves,protected):
         keep.extend(sorted((k for k in range(len(choices)) if k not in keep),
                            key=lambda k:-totals[k])[:3-len(keep)])
     return keep
+
+
+def finish_feed(info,seat,pools,sizes):
+    """Prove a teammate can go out next, for every compatible allocation.
+
+    At landlord_up the landlord acts first. Reject even a possible intercept,
+    including bombs, and never pass to give the landlord a free lead.
+    """
+    if not seat or sizes[2-seat]>3 or sum(sizes)>10:
+        return None
+    right,left=map(tuple,info.card_play_action_seq[-2:])
+    known=tuple(info.three_landlord_cards)
+    options=[tuple(m) for m in info.legal_actions
+             if not m or (len(m)==sizes[2-seat] and m not in bombs)]
+    if seat==2 and not left:
+        options=[m for m in options if m]
+    worlds=0
+    for r,l,_ in allocations(pools,sizes[1],seat,known):
+        worlds+=1
+        partner=r if seat==1 else l
+        if partner not in legal(partner,()):
+            return None
+        safe=[]
+        for move in options:
+            if seat==2 and any(legal(r,move or left)):
+                continue
+            # Passing twice restores the lead to the teammate.
+            target=move or (left if seat==1 else ())
+            if partner in legal(partner,target):
+                safe.append(move)
+        if not safe:
+            return None
+        options=safe
+    return min(options,default=None) if worlds else None

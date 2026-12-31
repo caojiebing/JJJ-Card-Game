@@ -1213,7 +1213,7 @@ class Window:
             for move,value in data.get('scores',[])[:5]:
                 line(f'{value:+.4f}    {move}')
             if not data.get('scores'):
-                line({'finish':'可直接出完','partner_finish':'队友剩一张，可直接接手走完'}
+                line({'finish':'可直接出完','partner_finish':'队友可接手走完'}
                      .get(data['reason'],'无可压牌型'))
             if data.get('mode')=='enumerate':
                 line(f"分牌覆盖   {data['covered']}/{data['possible']}   合并后 {data['trials']} 组")

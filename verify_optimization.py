@@ -38,7 +38,28 @@ def check_replies():
             assert answer==(e.show(target) if reason=='improved' else original)
 
 
+def feeds():
+    from verify_endgame import counts
+
+    def test(seat,hand,pool,sizes,bottom,left='',right=''):
+        trace={}
+        move=e.suggest(e.cards(hand),e.cards(left),e.cards(right),seat,
+                       bar=counts(e.cards(pool)),remaining=sizes,bottom=e.cards(bottom),
+                       trace=trace,plan=[])
+        return move if trace['reason']=='partner_finish' else None
+
+    assert test(1,'334K','447',(1,2),'7')=='3 3'
+    assert test(1,'334K','457',(1,2),'7') is None
+    assert test(2,'56K','39',(1,1),'3')=='5'
+    assert test(2,'56K','39',(1,1),'9') is None
+    assert test(2,'56K','39',(1,1),'') is None
+    assert test(2,'56K','39',(1,1),'3','8')=='不出'
+    assert test(2,'56K','39',(1,1),'3','','7') is None
+    assert test(2,'56K','33339',(1,4),'333') is None
+
+
 if __name__=='__main__':
     profiles()
     check_replies()
+    feeds()
     print('Policy checks OK')
