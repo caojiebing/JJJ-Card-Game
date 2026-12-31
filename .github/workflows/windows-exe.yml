@@ -63,6 +63,7 @@ jobs:
         run: |
           $exe = Get-Item dist/JJAdvisor-*.exe
           $modes = @{
+            "pure" = "--pure-fpdou"
             "role" = "--role-wp"
             "verified" = "--verified-search"
             "bid-wp" = "--bid-wp"
@@ -76,6 +77,8 @@ jobs:
           $arguments = '--check-search ' + $modes['combined']
           $check = Start-Process -FilePath $exe.FullName -ArgumentList $arguments -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
           if ($check.ExitCode -ne 0) { throw "Combined self-test failed with exit code $($check.ExitCode)" }
+          $pure = Start-Process -FilePath $exe.FullName -ArgumentList '--check-search --pure-fpdou' -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+          if ($pure.ExitCode -ne 0) { throw "Pure self-test failed with exit code $($pure.ExitCode)" }
           Get-ChildItem dist -File | Select-Object Name,Length
 
       - uses: actions/upload-artifact@v4

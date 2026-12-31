@@ -9,7 +9,8 @@ if __name__=='__main__':
     from multiprocessing import freeze_support
     freeze_support()
 
-SEARCH_PROFILE=('verified' if '--verified-search' in sys.argv else
+PURE='--pure-fpdou' in sys.argv
+SEARCH_PROFILE=('pure' if PURE else 'verified' if '--verified-search' in sys.argv else
                 'secure' if '--experimental-search' in sys.argv else 'classic')
 
 import tkinter as tk
@@ -28,7 +29,7 @@ import numpy as np
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from engine import cards, suggest, get_move_type, show, bid_score, HistoryConflict, LEVELS, deepen
-from engine import compare_routes, start_workers, ordered_actions, DECK, BLEND_MODEL, ROLE_MODEL, use_blend
+from engine import compare_routes, start_workers, ordered_actions, DECK, BLEND_MODEL, ROLE_MODEL, PURE_MODEL, use_blend
 import tempo
 import cooperation
 import loss_replay
@@ -51,9 +52,9 @@ from train_jj import retrain
 
 BLEND_WP='--blend-wp' in sys.argv
 BID_POLICY=next((p for p in ('guarded','wp','points','legacy') if '--bid-'+p in sys.argv),None)
-MODEL_NAME=BLEND_MODEL if BLEND_WP else (ROLE_MODEL if '--role-wp' in sys.argv else 'FPDou WP')
+MODEL_NAME=PURE_MODEL if PURE else BLEND_MODEL if BLEND_WP else (ROLE_MODEL if '--role-wp' in sys.argv else 'FPDou WP')
 APP_TITLE=f'出牌助手 V{VERSION} · {MODEL_NAME}'
-if SEARCH_PROFILE!='classic':
+if not PURE and SEARCH_PROFILE!='classic':
     APP_TITLE+=' · 严格复核' if SEARCH_PROFILE=='verified' else ' · 实验推演'
 if BID_POLICY:
     APP_TITLE+=' · 叫分'+{'wp':'胜率','points':'积分','guarded':'保守','legacy':'经典'}[BID_POLICY]
@@ -419,7 +420,7 @@ class Advisor:
         else:
             try:
                 move=suggest(h,l,r,seat,self.history,bar,remaining,
-                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom,blend=use_blend(MODEL_NAME,seat),
+                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom,blend=use_blend(MODEL_NAME,seat),pure=PURE,
                              secure=SEARCH_PROFILE in ('classic','verified','secure') and not self.gaps and not self.incomplete)
                 message=display_move(move)
             except HistoryConflict:
@@ -599,6 +600,9 @@ class Window:
         choices=[LEVELS[i][0] for i in VISIBLE_LEVELS]
         self.level=ttk.Combobox(strength,values=choices,state='readonly',width=10)
         self.level.current(VISIBLE_LEVELS.index(saved_level()))
+        if PURE:
+            self.level.configure(values=['即时'],state='disabled')
+            self.level.current(0)
         self.level.pack(side='left',padx=8)
         self.level.bind('<<ComboboxSelected>>',self.change_level)
         self.progress=tk.StringVar(value=self.budget_text())
@@ -1219,7 +1223,7 @@ class Window:
             for move,value in data.get('scores',[])[:5]:
                 line(f'{value:+.4f}    {move}')
             if not data.get('scores'):
-                line({'finish':'可直接出完','partner_finish':'队友可接手走完'}
+                line({'forced':'只有一种合法出法','finish':'可直接出完','partner_finish':'队友可接手走完'}
                      .get(data['reason'],'无可压牌型'))
             if data.get('mode')=='enumerate':
                 line(f"分牌覆盖   {data['covered']}/{data['possible']}   合并后 {data['trials']} 组")
@@ -1367,9 +1371,11 @@ class Window:
             self.toggle()
 
     def selected_level(self):
-        return VISIBLE_LEVELS[self.level.current()]
+        return 0 if PURE else VISIBLE_LEVELS[self.level.current()]
 
     def budget_text(self):
+        if PURE:
+            return '纯模型 · 无推演'
         return f'最多 {LEVELS[self.selected_level()][1]:g} 秒'
 
     def shutdown(self,event):
@@ -1599,7 +1605,7 @@ class Window:
             if len(hand)>(17 if self.role.current()>0 else 20):
                 raise ValueError('手牌张数过多')
             trace={}
-            move=suggest(hand,left,right,self.role.current(),plan=[],trace=trace,blend=use_blend(MODEL_NAME,self.role.current()))
+            move=suggest(hand,left,right,self.role.current(),plan=[],trace=trace,blend=use_blend(MODEL_NAME,self.role.current()),pure=PURE)
             self.show_model(trace)
             self.result.set(move if move in ('不出','要不起') else '出 '+move)
             self.status.set('手动试算')
@@ -2040,8 +2046,10 @@ def warm_policy(stop):
             if stop.is_set():
                 return
             fpdou_policy.session(role)
-            resnet_policy.session(role)
-        resnet_policy.prepare_gpu(stop)
+            if not PURE:
+                resnet_policy.session(role)
+        if not PURE:
+            resnet_policy.prepare_gpu(stop)
     except (Exception,SystemExit):
         logging.exception('GPU 推理不可用，保留 CPU 路径')
 
@@ -2050,7 +2058,7 @@ def main():
     user.SetProcessDPIAware()
     root=tk.Tk()
     app=Window(root)
-    app.workers=start_workers()
+    app.workers=None if PURE else start_workers()
     app.accelerator=ThreadPoolExecutor(1)
     app.accelerator.submit(warm_policy,app.warm_stop)
     app.accelerator.submit(warm_recognition,jj_recognition.active_model)
@@ -2082,6 +2090,14 @@ if __name__=='__main__':
         for model in ('cards-v6.weights','cards.weights'):
             jj_recognition.active_model=model
             jj_recognition.yolo_detect(np.zeros((300,1400,3),np.uint8))
+        if PURE:
+            for seat in range(3):
+                plans=[]
+                trace={}
+                answer=suggest(cards('2AAQQJJ843'),[12],[10],seat,pure=True,plan=plans,trace=trace)
+                if plans or answer!=trace['scores'][0][0]:
+                    sys.exit(1)
+            sys.exit(0)
         plans=[]
         suggest(cards('2AAQQJJ843'),[12],[10],0,
                 bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2),remaining=(10,10),plan=plans,blend=use_blend(MODEL_NAME,0))

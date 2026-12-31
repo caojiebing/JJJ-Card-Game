@@ -218,6 +218,7 @@ def ordered_actions(hand,target):
 
 BLEND_MODEL='FPDou + DouZero WP'
 ROLE_MODEL='地主融合 · 农民 FPDou'
+PURE_MODEL='纯 FPDou WP'
 
 
 def use_blend(model,seat):
@@ -243,7 +244,7 @@ def average_observations(info,score):
     return np.mean(values,axis=0)
 
 
-def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False, blend=False):
+def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False, blend=False, pure=False):
     # Clockwise play: self, right, left. A visible left play takes precedence.
     if not 1<=len(hand)<=20 or Counter(hand+left+right)-DECK:
         raise ValueError('请核对张数和重复牌')
@@ -321,6 +322,22 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
                      recent=[show(m) or '过' for m in info.card_play_action_seq[-15:]],
                      last=[show(info.last_move_dict[p]) or '过' for p in (role,L,R)],
                      played=[show(info.played_cards[p]) for p in (role,L,R)])
+    if pure:
+        # No finish shortcuts, tie heuristics, blending or search in the
+        # reference path. Forced actions do not require model inference.
+        moves=info.legal_actions
+        if len(moves)==1:
+            if trace is not None:
+                trace.update(reason='forced' if moves[0] else 'no_response',
+                             legal_moves=[show(moves[0]) or '不出'])
+            return show(moves[0]) or '要不起'
+        values=average_observations(info,lambda state:
+                                    fpdou_policy.scores(state,sorted(known.elements())))
+        if trace is not None:
+            labels=[(show(m) or '不出',float(v)) for m,v in zip(moves,values)]
+            trace.update(reason='pure',all_scores=labels,
+                         scores=sorted(labels,key=lambda item:-item[1])[:5],pools=0)
+        return show(moves[int(np.argmax(values))]) or '不出'
     if hand in info.legal_actions:
         if trace is not None:
             trace['reason']='finish'
