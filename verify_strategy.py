@@ -7,13 +7,13 @@ def choose(hand, bar, left=''):
 
 # A policy preference must survive a previously forced safe lead.
 import numpy as np
-def prefer_three(role,obs):
-    result=np.zeros(len(obs['x_batch']))
-    result[obs['legal_actions'].index([3])]=1.
+def prefer_three(info,bottom):
+    result=np.zeros(len(info.legal_actions))
+    result[info.legal_actions.index([3])]=1.
     return result
 
 low=(0,0,0,0,0,0,0,0,0,0,0,1,1,1)
-with patch('engine.scores',side_effect=prefer_three) as policy:
+with patch('engine.fpdou_policy.scores',side_effect=prefer_three) as policy:
     assert choose('334455K',low)=='3'
     assert policy.called
     assert choose('34567DX',None)=='3'
@@ -27,6 +27,6 @@ assert remaining_cards(DECK,(1,2,3,4,1))[30]==1
 assert remaining_cards(DECK,(0,2,3,4,1))[30]==0
 assert remaining_cards(DECK,(0,5,0,0,0))==DECK
 # Allow the model to pass even if a non-bomb reply has a similar score.
-with patch('engine.scores',return_value=np.array([0.,.005])):
+with patch('engine.fpdou_policy.scores',return_value=np.array([0.,.005])):
     assert choose('345',None,'4')=='不出'
 print('Strategy OK')

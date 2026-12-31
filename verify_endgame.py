@@ -27,8 +27,15 @@ def check():
     kwargs=dict(bar=counts(cards('345779A')),remaining=(3,4))
     with patch('engine.evaluate',return_value=None):
         original=suggest(*args,**kwargs)
-    assert original=='2'
-    assert suggest(*args,**kwargs)=='K'
+    moves=list(map(list,e.ordered_actions(tuple(args[0]),())))
+    wins,total=evaluate(args[0],moves,0,[],[],[tuple(cards('345779A'))],4,seconds=10)
+    assert total==35 and wins[moves.index([17])]==25
+    assert wins[moves.index(cards(original))]==total
+    assert suggest(*args,**kwargs)==original
+    # A strictly inferior policy action must be corrected by a complete search.
+    with patch('engine.fpdou_policy.scores',return_value=e.np.array([0.,0.,0.,0.,.5,1.])), \
+         patch('engine.evaluate',return_value=(wins,total)):
+        assert suggest(*args,**kwargs)=='K'
     print('Endgame OK')
 
 def compare(exe):

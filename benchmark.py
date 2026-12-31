@@ -4,6 +4,7 @@ os.environ['OPENBLAS_NUM_THREADS']='1'
 from concurrent.futures import ProcessPoolExecutor
 from collections import Counter
 from functools import lru_cache
+import math
 import random
 import sys
 import json
@@ -93,21 +94,19 @@ def simulate(seed,profile,cap,seconds,level=2):
         info=game.game_infoset
         role=info.player_position
         moves=info.legal_actions
+        measured=role==e.ROLES[seat] and len(moves)>1
+        if measured:
+            start=perf_counter()
         if len(moves)==1:
             move=moves[0]
         elif role!=e.ROLES[seat] or profile=='wp':
             move=moves[int(e.np.argmax(e.scores(role,e.get_obs(info))))]
         elif profile in ('fpdou','blend'):
-            start=perf_counter()
             scorer=e.blended_scores if profile=='blend' else e.fpdou_policy.scores
             move=moves[int(e.np.argmax(scorer(info)))]
-            times.append(perf_counter()-start)
         elif profile=='resnet-only':
-            start=perf_counter()
             move=moves[e.resnet_policy.propose(info)]
-            times.append(perf_counter()-start)
         else:
-            start=perf_counter()
             seq=[[],[]]+info.card_play_action_seq
             right,left=seq[-2:]
             hist=list(zip(seq[seat:-2:3],seq[seat+1:-2:3],seq[seat+2:-2:3]))
@@ -123,12 +122,12 @@ def simulate(seed,profile,cap,seconds,level=2):
                 answer,_=e.deepen(plans[0],level,Event(),report,seconds,profile=profile,sample_cap=cap)
                 insufficient+=report.get('mode')=='sample' and report['trials']<24
                 errors+='resnet_error' in report
-            elapsed=perf_counter()-start
-            times.append(elapsed)
-            slow+=elapsed>seconds
             move=[] if answer in ('不出','要不起') else e.cards(answer)
             if move not in moves:
                 raise ValueError((seed,role,answer,moves))
+        if measured:
+            times.append(perf_counter()-start)
+            slow+=times[-1]>seconds
         game.players=[role]
         game.step(None,move)
     win=int((game.winner=='landlord')==(seat==0))
@@ -143,7 +142,7 @@ def pair(args):
 
 def checkpoint(path,profiles,cap,seconds,level=2):
     # Never mix results from different strategies, weights or budgets.
-    files=[Path(__file__),Path(e.secure_finish.__file__),Path(e.cooperation.__file__),Path(e.tempo.__file__),Path(e.hand_plan.__file__),Path(e.control.__file__),Path(e.__file__),Path(e.resnet_policy.__file__),
+    files=[*sorted((Path(__file__).parent/"upstream/douzero/env").glob("*.py")),Path(__file__),Path(e.secure_finish.__file__),Path(e.cooperation.__file__),Path(e.tempo.__file__),Path(e.hand_plan.__file__),Path(e.control.__file__),Path(e.__file__),Path(e.resnet_policy.__file__),
            Path(e.fpdou_policy.__file__),*sorted(e.DATA.glob('fpdou_*.onnx')),
            Path(e.evaluate.__code__.co_filename),*sorted(e.DATA.glob('resnet_*.onnx')),
            *(e.DATA/(role+'.npz') for role in e.ROLES)]
@@ -162,6 +161,31 @@ def checkpoint(path,profiles,cap,seconds,level=2):
     return done
 
 
+def paired_stats(rows, profiles):
+    """Pair by seed. Report exact two-sided McNemar p against the first policy."""
+    for seat,role in enumerate([*e.ROLES,'all']):
+        group=[r for seed,r in rows if seat==3 or seed%3==seat]
+        if not group:
+            continue
+        for i,name in enumerate(profiles):
+            values=[r[i] for r in group]
+            times=[t for v in values for t in v[2]]
+            diff=Counter(r[i][0]-r[0][0] for r in group)
+            gained,lost=diff[1],diff[-1]
+            n=gained+lost
+            tail=sum(math.comb(n,k) for k in range(min(gained,lost)+1))
+            wins=sum(v[0] for v in values)
+            yield dict(role=role,profile=name,games=len(group),wins=wins,
+                       win_pct=round(100*wins/len(group),3),gained=gained,lost=lost,
+                       delta_pp=round(100*(gained-lost)/len(group),3),
+                       paired_p=min(1.,2*tail/(1<<n)),
+                       mean_units=round(sum(v[1] for v in values)/len(group),4),
+                       decisions=len(times),p95_ms=round(e.np.percentile(times,95)*1000,2) if times else None,
+                       over_budget_pct=round(100*sum(v[4] for v in values)/len(times),2) if times else None,
+                       searches=sum(v[3] for v in values),under24=sum(v[5] for v in values),
+                       model_errors=sum(v[6] for v in values))
+
+
 def evaluate():
     import argparse
     parser=argparse.ArgumentParser()
@@ -174,7 +198,10 @@ def evaluate():
     parser.add_argument('--cap',type=int)
     parser.add_argument('--seconds',type=float)
     parser.add_argument('--resume',type=Path)
+    parser.add_argument('--report',type=Path)
     a=parser.parse_args()
+    if a.report and a.resume and a.report.resolve()==a.resume.resolve():
+        parser.error('report and resume paths must differ')
     _,budget,_,_,limit=e.LEVELS[a.level]
     if a.cap is None:
         a.cap=limit
@@ -197,19 +224,14 @@ def evaluate():
             if len(done)%30==0:
                 print('completed',len(done),flush=True)
     rows=[(seed,done[seed]) for seed in seeds]
-    for seat,role in enumerate([*e.ROLES,'all']):
-        group=[r for seed,r in rows if seat==3 or seed%3==seat]
-        if not group:
-            continue
-        for i,name in enumerate(profiles):
-            values=[r[i] for r in group]
-            times=[t for v in values for t in v[2]]
-            diff=Counter(r[i][0]-r[0][0] for r in group)
-            print(role,name,'wins',sum(v[0] for v in values),'/',len(group),
-                  'gained/lost',diff[1],diff[-1],'mean points',round(sum(v[1] for v in values)/len(group),3),
-                  'p95 ms',round(e.np.percentile(times,95)*1000) if times else '-',
-                  'decisions',len(times),'searches/over-budget/under24/model-errors',
-                  *(sum(v[k] for v in values) for k in range(3,7)))
+    stats=list(paired_stats(rows,profiles))
+    for row in stats:
+        print(json.dumps(row))
+    if a.report:
+        a.report.parent.mkdir(parents=True,exist_ok=True)
+        report=dict(seed=a.seed,count=a.count,profiles=profiles,cap=a.cap,seconds=a.seconds,
+                    level=a.level,workers=a.workers,opponents='DouZero WP',results=stats)
+        a.report.write_text(json.dumps(report,indent=2),encoding='utf8')
 
 
 if __name__=='__main__':
