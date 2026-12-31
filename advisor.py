@@ -27,7 +27,7 @@ import numpy as np
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from engine import cards, suggest, get_move_type, show, bid_score, HistoryConflict, LEVELS, deepen
-from engine import compare_routes, start_workers, ordered_actions, DECK, BLEND_MODEL
+from engine import compare_routes, start_workers, ordered_actions, DECK, BLEND_MODEL, ROLE_MODEL, use_blend
 import tempo
 import cooperation
 import loss_replay
@@ -49,7 +49,7 @@ from review import Review, pending
 from train_jj import retrain
 
 BLEND_WP='--blend-wp' in sys.argv
-MODEL_NAME=BLEND_MODEL if BLEND_WP else 'FPDou WP'
+MODEL_NAME=BLEND_MODEL if BLEND_WP else (ROLE_MODEL if '--role-wp' in sys.argv else 'FPDou WP')
 APP_TITLE=f'出牌助手 V{VERSION} · {MODEL_NAME}'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
 
 
@@ -412,7 +412,7 @@ class Advisor:
         else:
             try:
                 move=suggest(h,l,r,seat,self.history,bar,remaining,
-                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom,blend=BLEND_WP,
+                             plan=self.plan if instant else None,trace=trace,bottom=self.bottom,blend=use_blend(MODEL_NAME,seat),
                              secure=SEARCH_PROFILE in ('classic','secure') and not self.gaps and not self.incomplete)
                 message=display_move(move)
             except HistoryConflict:
@@ -1592,7 +1592,7 @@ class Window:
             if len(hand)>(17 if self.role.current()>0 else 20):
                 raise ValueError('手牌张数过多')
             trace={}
-            move=suggest(hand,left,right,self.role.current(),plan=[],trace=trace,blend=BLEND_WP)
+            move=suggest(hand,left,right,self.role.current(),plan=[],trace=trace,blend=use_blend(MODEL_NAME,self.role.current()))
             self.show_model(trace)
             self.result.set(move if move in ('不出','要不起') else '出 '+move)
             self.status.set('手动试算')
@@ -2076,7 +2076,7 @@ if __name__=='__main__':
             jj_recognition.yolo_detect(np.zeros((300,1400,3),np.uint8))
         plans=[]
         suggest(cards('2AAQQJJ843'),[12],[10],0,
-                bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2),remaining=(10,10),plan=plans,blend=BLEND_WP)
+                bar=(0,1,1,3,1,1,1,1,3,3,1,1,1,2),remaining=(10,10),plan=plans,blend=use_blend(MODEL_NAME,0))
         workers=start_workers()
         try:
             report={}

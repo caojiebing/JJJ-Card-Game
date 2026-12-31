@@ -215,6 +215,11 @@ def ordered_actions(hand,target):
 
 
 BLEND_MODEL='FPDou + DouZero WP'
+ROLE_MODEL='地主融合 · 农民 FPDou'
+
+
+def use_blend(model,seat):
+    return model==BLEND_MODEL or (model==ROLE_MODEL and seat==0)
 
 
 def blended_scores(info, bottom=None):
@@ -687,7 +692,7 @@ def replay_plan(row):
     history=[tuple(map(cards,turn)) for turn in row['history']]
     bar,sizes=row['used_counts']
     suggest(hand,left,right,row['seat'],history,tuple(bar),tuple(sizes),
-            plan=plan,bottom=cards(row.get('bottom') or ''),blend=row.get('model_version')==BLEND_MODEL)
+            plan=plan,bottom=cards(row.get('bottom') or ''),blend=use_blend(row.get('model_version'),row['seat']))
     return plan[0] if plan else None
 
 
