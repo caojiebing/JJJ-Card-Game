@@ -107,6 +107,35 @@ def auctions():
     assert stats['legacy']==dict(eligible=3,calls=2,landlord=2,wins=1,net_units=6,loss_units=6)
 
 
+def losses():
+    import json
+    from io import BytesIO
+    from zipfile import ZipFile
+    import train_loss_mix as train
+    from verify_endgame import counts
+    from collections import defaultdict
+
+    row=dict(turn=1,seat=0,actual='Q',final='Q',matched=True,reliable=True,
+             cards=['47TQK2','',''],history=[],used_counts=[counts(e.cards('345779A')),[3,4]],
+             scores=[['2',0],['Q',1]],source='next_hand')
+    game=dict(session='s',deal=1,deal_id='s1')
+    with BytesIO() as data:
+        with ZipFile(data,'w') as z:
+            rows=[dict(game,event='deal_end',review=[row,dict(row,turn=2,gaps=True)]),
+                  dict(game,event='outcome_mark',result='loss'),
+                  dict(game,event='deal_end',deal_id='s2',review=[row],outcome={'result':'loss'})]
+            z.writestr('decisions.jsonl','\n'.join(map(json.dumps,rows)))
+        result=train.train(data)
+        assert result['counts']==dict(malformed=0,manual_losses=1,labeled_turns=1),result
+        assert result['roles']['landlord']['status']=='insufficient_data'
+    samples=[defaultdict(list) for _ in range(3)]
+    for i in range(100):
+        samples[0][str(i)]=[[.7,.3,0,.1,.2]]*2
+    fit=train.fit(samples)['landlord']
+    assert fit['candidate_wp_weight']==.5 and fit['held_out_regret']==0
+    assert fit['train_games']+fit['test_games']==100
+
+
 if __name__=='__main__':
     profiles()
     check_replies()
@@ -114,4 +143,5 @@ if __name__=='__main__':
     counters()
     splits()
     auctions()
+    losses()
     print('Policy checks OK')
