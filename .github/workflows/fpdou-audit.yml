@@ -13,11 +13,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: true
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Check paper protocol
@@ -26,30 +26,18 @@ jobs:
           curl --fail --location --retry 2 https://arxiv.org/pdf/2612.39450 -o paper.pdf
           python - <<'PY'
           from pypdf import PdfReader
-          for page in PdfReader('paper.pdf').pages:
-              lines=page.extract_text().splitlines()
-              for i,line in enumerate(lines):
-                  if any(k in line.lower() for k in ('each pair of methods','1 fpdou','score distribution','expectation of','model selection','evaluation metric')):
-                      print('::notice::'+' '.join(lines[max(0,i-1):i+6])[:650].replace('%','%25'))
+          text=' '.join(' '.join(page.extract_text() for page in PdfReader('paper.pdf').pages).split())
+          assert 'FPDou' in text and '10,000 decks' in text and 'each deck is played twice' in text
           PY
-      - name: Check reference sources and checkpoint identities
-        if: always()
+      - name: Compare 1000 desktop positions with original PyTorch and legal moves
         run: |
-          python -m pip install gdown
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==2.2.6 onnxruntime==1.32.0 gdown
           gdown 12NyPl7aOivItoPMnNei2A-F0KMHVsa-U -O reference.zip
-          python - <<'PY'
-          import hashlib, zipfile
-          import pathlib
-          print('::notice::archive',hashlib.sha256(pathlib.Path('reference.zip').read_bytes()).hexdigest())
-          with zipfile.ZipFile('reference.zip') as z:
-              for name in z.namelist():
-                  if name.startswith('fpdou/fpdou/') and name.endswith('.py'):
-                      data=z.read(name).decode()
-                      if name.endswith('/env/env.py'):
-                          part=data.split('def get_obs2d(')[1].split('def _get_one_hot')[0]
-                          print('::notice::',' '.join(part.split())[:3100])
-                      if name.endswith('/evaluation/deep_agent.py'):
-                          print('::notice::',' '.join(data.split())[:2200])
-                      if 'distribution' in name.lower() or 'class Model' in data:
-                          print('::notice::',name, ' '.join(line for line in data.splitlines() if line.startswith(('from ','import ','def ','class ')))[:600])
-          PY
+          if ! python audit_fpdou.py --archive reference.zip > report.txt 2>&1; then
+            tail -20 report.txt
+            echo "::error::$(tail -10 report.txt | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "::notice::$(tail -1 report.txt)"
+          tail -1 report.txt >> "$GITHUB_STEP_SUMMARY"
