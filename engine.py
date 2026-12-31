@@ -244,7 +244,7 @@ def average_observations(info,score):
     return np.mean(values,axis=0)
 
 
-def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False, blend=False, pure=False):
+def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, plan=None, trace=None, bottom=(), secure=False, blend=False, pure=False, replay=None):
     # Clockwise play: self, right, left. A visible left play takes precedence.
     if not 1<=len(hand)<=20 or Counter(hand+left+right)-DECK:
         raise ValueError('请核对张数和重复牌')
@@ -337,7 +337,12 @@ def suggest(hand, left, right, seat, history=(), bar=None, remaining=None, *, pl
             labels=[(show(m) or '不出',float(v)) for m,v in zip(moves,values)]
             trace.update(reason='pure',all_scores=labels,
                          scores=sorted(labels,key=lambda item:-item[1])[:5],pools=0)
-        return show(moves[int(np.argmax(values))]) or '不出'
+        best=int(np.argmax(values))
+        # Offline route comparison needs the exact raw ranking, including
+        # positions where classic search would take a finish shortcut.
+        if replay is not None and reliable:
+            replay.append((info,seat,pools,tuple(remaining),best,values))
+        return show(moves[best]) or '不出'
     if hand in info.legal_actions:
         if trace is not None:
             trace['reason']='finish'
@@ -738,8 +743,10 @@ def replay_plan(row):
     hand,left,right=map(cards,row['cards'])
     history=[tuple(map(cards,turn)) for turn in row['history']]
     bar,sizes=row['used_counts']
+    pure=row.get('profile')=='pure' or row.get('model_version')==PURE_MODEL
     suggest(hand,left,right,row['seat'],history,tuple(bar),tuple(sizes),
-            plan=plan,bottom=cards(row.get('bottom') or ''),blend=use_blend(row.get('model_version'),row['seat']))
+            plan=plan if not pure else None,pure=pure,replay=plan if pure else None,
+            bottom=cards(row.get('bottom') or ''),blend=use_blend(row.get('model_version'),row['seat']))
     return plan[0] if plan else None
 
 

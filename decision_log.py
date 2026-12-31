@@ -15,7 +15,7 @@ from time import monotonic
 from engine import cards, show, get_move_type
 from win_report import add_reports
 
-VERSION='10.15'
+VERSION='10.16'
 RESULTS={'win':'胜','loss':'负',None:'未标记'}
 
 
@@ -345,13 +345,28 @@ class DecisionLog:
         if not self.pending:
             self.turn+=1
             self.pending=dict(start=monotonic(),suggestions=[],candidate=None,initial=quick)
+        if trace.get('reason')=='inference_pending' and self.pending['suggestions']:
+            # A correction can be overtaken by the actual play. Keep the
+            # published scores and their original input until it completes.
+            return
+        if self.pending['initial']=='思考中' and trace.get('reason')!='inference_pending':
+            self.pending['initial']=quick
+        # A pending inference and its completion describe the same turn.
+        previous=self.pending.get('context',{})
+        bottom_changed=(previous.get('bottom') is not None and trace.get('bottom') is not None
+                        and previous['bottom']!=trace['bottom'])
         self.pending.update(context={k:trace.get(k) for k in
-                                     ('sizes','positions','issue','quick_ms','used_counts','sources','model_version','history','bottom','decision_mode','policy_override',
+                                     ('sizes','positions','issue','quick_ms','inference_ms','used_counts','sources','model_version','history','bottom','decision_mode','policy_override',
                                       'target','legal','reliable','known','bombs','bottom_conflict','recovered',
                                       'level','profile','model','clock_used','gaps','incomplete')},
                             seat=seat,used_cards=trace['used_cards'],quick=quick,
                             scores=trace.get('all_scores',[]),legal=trace.get('legal_moves',[]),
                             reason=trace.get('reason'))
+        if bottom_changed:
+            self.pending['context']['bottom_updated']=True
+        for key in ('recovered','bottom_updated','repaired','transition_conflict'):
+            if trace.get(key) or previous.get(key):
+                self.pending['context'][key]=trace.get(key) or previous[key]
 
     def observe(self,hand):
         # A stable smaller hand can be the only evidence if an opponent wins.

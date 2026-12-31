@@ -31,6 +31,7 @@ from tkinter import ttk, filedialog, messagebox
 import cv2
 import numpy as np
 from collections import Counter, deque
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from engine import cards, suggest, get_move_type, show, bid_score, HistoryConflict, LEVELS, deepen
 from engine import compare_routes, start_workers, ordered_actions, DECK, BLEND_MODEL, ROLE_MODEL, PURE_MODEL, use_blend
@@ -186,24 +187,66 @@ class Opening:
                     return tuple(cards(ranks))
 
 
+def score_live(current,seat,history,bar,remaining,bottom):
+    """Worker receives a private snapshot. Tk and the live session stay on the UI thread."""
+    trace={}
+    started=perf_counter()
+    move=suggest(*current,seat,history,bar,remaining,trace=trace,bottom=bottom,pure=True)
+    trace['inference_ms']=round((perf_counter()-started)*1000)
+    return display_move(move),trace
+
+
 class Advisor:
     def __init__(self):
+        self.pending_score=None
         self.counter=LocalCounter()
         self.reset()
 
+    def cancel_score(self):
+        if self.pending_score is not None:
+            self.pending_score[0].cancel()
+            self.pending_score=None
+
+    def poll_score(self,trace):
+        future,started=self.pending_score
+        if not future.done():
+            return self.message
+        self.pending_score=None
+        try:
+            self.message,data=future.result()
+            self.decision=data
+        except HistoryConflict:
+            self.gaps=self.incomplete=self.blocked=True
+            self.issue='已出牌冲突'
+            self.analysis_counts=(None,self.last_sizes)
+            self.message='牌序异常，请核对'
+            data=dict(reason='invalid_transition',invalid_transition=True)
+        except Exception:
+            logging.exception('纯模型推理失败')
+            self.message='推理失败，请核对'
+            data=dict(reason='inference_error')
+        data.update(issue=self.issue,quick_ms=round((perf_counter()-started)*1000))
+        if trace is not None:
+            trace.update(data)
+        return self.message
+
     def reset(self):
+        self.cancel_score()
         self.counter.clear()
         self.seat=-1
         self.opening=Opening()
         self.history=[]
         self.bottom=()
         self.pending_bottom=''
+        self.bottom_reads=0
+        self.bottom_proven=False
         self.used_bottom=()
         self.decision=None
         self.issue=''
         self.plan=[]
         self.analysis_counts=None
         self.last=None
+        self.last_frame=None
         self.last_sizes=None
         self.last_observed=None
         self.blocked=False
@@ -218,9 +261,26 @@ class Advisor:
         self.message='等待发牌'
 
     def observe_bottom(self,value):
-        if not self.bottom and value and value==self.pending_bottom:
-            self.bottom=tuple(cards(value))
+        self.bottom_reads=self.bottom_reads+1 if value and value==self.pending_bottom else 1
         self.pending_bottom=value
+        if not value or self.bottom_proven or self.bottom_reads<(3 if self.bottom else 2):
+            return
+        candidate=tuple(cards(value))
+        if len(candidate)!=3 or candidate==self.bottom or Counter(candidate)-DECK:
+            return
+        if self.last:
+            # Reconstruct the landlord's possible initial cards. Reject a
+            # replacement that would duplicate a card held by either farmer.
+            hand,left,right=self.last
+            played=[[],list(left),list(right)]
+            for r,l,mine in self.history:
+                for pile,move in zip(played,(mine,l,r)):
+                    pile.extend(move)
+            own=Counter(hand+played[0])
+            possible=own if self.seat==0 else DECK-own-Counter(played[3-self.seat])
+            if Counter(candidate)-possible:
+                return
+        self.bottom=candidate
 
     def recover_moves(self,left,right,remaining):
         # A play can disappear before the local buttons light up. Only use a
@@ -267,8 +327,10 @@ class Advisor:
         history=self.history+self.trail.build(self.last,(hand,*moves),self.last_sizes)
         self.counter.record(self.seat,history,(hand,*moves),remaining,self.gaps)
 
-    def update(self, frame, bar=None, remaining=None, *, instant=False, trace=None):
+    def update(self, frame, bar=None, remaining=None, *, instant=False, trace=None, executor=None):
         values,seat,state=frame
+        if self.pending_score and self.last_frame!=frame:
+            self.cancel_score()
         hand,left,right=values
         if state.startswith('bid'):
             if self.seat>=0:
@@ -332,22 +394,30 @@ class Advisor:
             self.previous=frame
             if state!='forced':
                 return '识别中'
-        if self.between:
+        recovered=None
+        if self.between and self.last and not self.gaps and not self.incomplete:
+            recovered=self.trail.missed_pass(self.last,tuple(map(cards,values)),self.last_sizes,remaining)
+        if self.between and not recovered:
             left,right=self.recover_moves(left,right,remaining)
             if trace is not None and values[1:]!=(left,right):
                 trace['recovered']=(left,right)
             values=hand,left,right
-        current=tuple(map(cards,values))
+        # Preserve a verified faded play across repeated scans of the same
+        # raw frame, including a late bottom-card correction.
+        current=self.last if self.last_frame==frame and not self.between else tuple(map(cards,values))
         h,l,r=current
         if current==self.last and not self.between and self.last_observed:
             remaining=tuple(n or old for n,old in zip(remaining or (None,None),self.last_observed))
         same_counts=not remaining or not self.last_sizes or all(
             not n or n==self.last_sizes[i] for i,n in enumerate(remaining))
         recalculating=instant and (self.bottom!=self.used_bottom or (remaining and (not same_counts or (not self.last_sizes and remaining!=self.last_observed))))
+        if self.message=='思考中' and not self.pending_score:
+            recalculating=True
         if self.blocked and self.last==current and same_counts:
             return self.message
         self.blocked=False
-        if self.last==current and same_counts and not recalculating and not (self.gaps and not self.decision and state=='play'):
+        if self.last==current and same_counts and not recalculating and not (
+                self.gaps and not self.decision and state=='play' and self.message!='记录不全，请核对'):
             if self.between or self.counter.counts is None:
                 self.counter.record(seat,self.history,current,self.last_sizes,self.gaps)
             # A grey button animation may briefly look like a forced pass.
@@ -356,8 +426,11 @@ class Advisor:
             self.between=False
             if self.forced_values and state=='play':
                 self.forced_values=None
+            elif self.pending_score:
+                return self.poll_score(trace)
             else:
                 return self.message
+        self.cancel_score()
         before=Counter(self.last[0]) if self.last else Counter()
         after=Counter(h)
         if (self.last and self.last[1:]==(l,r) and after<before and same_counts
@@ -377,9 +450,10 @@ class Advisor:
                 self.history.clear()
                 self.bottom=()
                 self.pending_bottom=''
+                self.bottom_proven=False
                 self.gaps=False
             elif self.between and (self.last!=current or not same_counts):
-                rows=self.trail.build(self.last,current,self.last_sizes)
+                rows=recovered or self.trail.build(self.last,current,self.last_sizes)
                 if trace is not None:
                     trace['inferred_play']=show(rows[0][2]) or '不出'
                 valid=valid_transition(self.last,rows,current)
@@ -403,6 +477,8 @@ class Advisor:
             # Losing the seat digits cannot repair an earlier missing play.
             self.gaps=True
         self.counter.record(seat,self.history,current,remaining,self.gaps)
+        if trace is not None and self.last==current and self.used_bottom!=self.bottom:
+            trace['bottom_updated']=True
         self.used_bottom=self.bottom
         self.issue=self.counter.issue
         self.incomplete=self.counter.estimated
@@ -417,10 +493,22 @@ class Advisor:
             if trace is not None:
                 trace.update(reason='invalid_transition',invalid_transition=True)
             message='牌序异常，请核对'
+        elif PURE and instant and self.incomplete and state=='play':
+            # No reliable unseen-card plane can be formed after a gap.
+            if trace is not None:
+                trace['reason']='missing_history'
+            message='记录不全，请核对'
         elif state=='forced':
             if trace is not None:
                 trace['reason']='forced_button'
             message='要不起'
+        elif PURE and executor is not None:
+            started=perf_counter()
+            snapshot=deepcopy((current,seat,self.history,bar,remaining,self.bottom))
+            self.pending_score=(executor.submit(score_live,*snapshot),started)
+            if trace is not None:
+                trace['reason']='inference_pending'
+            message='思考中'
         else:
             try:
                 move=suggest(h,l,r,seat,self.history,bar,remaining,
@@ -440,6 +528,7 @@ class Advisor:
             trace['issue']=self.issue
         self.decision=trace if trace and trace.get('positions') else None
         self.last=current
+        self.last_frame=frame
         self.message=message
         return message
 
@@ -1429,10 +1518,12 @@ class Window:
             else:
                 self.progress.set(self.budget_text())
             return message
-        # Late counter or bottom-card readings must not replace a published move.
-        if self.final_move and self.active_key and self.active_key[0]==frame:
-            return self.final_move
         key=(frame,bar,remaining,level,self.session.used_bottom)
+        # Search results stay locked. Pure decisions may be corrected only
+        # after the new observation has passed the same turn checks.
+        if self.final_move and self.active_key and self.active_key[0]==frame:
+            if not PURE or self.active_key==key:
+                return self.final_move
         if not plan or not remaining or not bar:
             if self.active_key:
                 self.cancel_search('缺少推演条件')
@@ -1708,6 +1799,7 @@ class Window:
             self.session.repair=None
             self.resume_candidate=None
             self.events.write('suspend',seat=self.session.seat,hand=show(self.session.last[0]))
+        self.session.cancel_score()
         self.cancel_search('暂失牌桌')
         self.vote=Vote()
         self.previous_sizes=None
@@ -1740,8 +1832,9 @@ class Window:
                 lost=sorted((Counter(game.last[0])-Counter(cards(hand))).elements())
                 legal_moves=(game.decision or {}).get('all_scores',[])
                 if (age<=4 and not game.gaps and not game.incomplete and game.last_sizes
-                        and state=='wait' and lost and show(lost) in dict(legal_moves)
-                        and not any(values[1:]) and not any(game.last[1:])):
+                        and lost and show(lost) in dict(legal_moves)
+                        and ((state=='wait' and not any(values[1:]) and not any(game.last[1:]))
+                             or (PURE and state=='play'))):
                     game.repair=(cards(hand),game.last_sizes,lost)
                     game.repair_start=perf_counter()
                 else:
@@ -1752,6 +1845,8 @@ class Window:
                 game.incomplete=True
                 game.issue='断连期间记录待核对'
                 game.decision=None
+                if PURE:
+                    game.message='断连期间记录待核对'
             if tuple(map(cards,values))!=game.last:
                 game.between=True
             self.events.write('reconnect',elapsed_ms=round(age*1000),bottom_match=bottom_ok,
@@ -1786,17 +1881,13 @@ class Window:
             return
         if any(seen-{m} for seen,m in zip(game.observed,moves)):
             return
-        # Reject an impossible sequence even if the counts happen to agree.
-        target=lost
-        for move in (right,left):
-            if move:
-                ranks=tuple(cards(move))
-                if ranks not in legal(ranks,tuple(target)):
-                    return
-                target=ranks
-        check=LocalCounter()
+        # Confirm the entire missed transition, including our own play.
         current=tuple(map(cards,frame[0]))
-        check.record(seat,game.history+[(game.last[2],game.last[1],lost)],current,after)
+        rows=[(game.last[2],game.last[1],lost)]
+        if not valid_transition(game.last,rows,current):
+            return
+        check=LocalCounter()
+        check.record(seat,game.history+rows,current,after)
         if check.estimated:
             return
         game.gaps=game.incomplete=False
@@ -1877,6 +1968,7 @@ class Window:
                     revealed=self.session.opening.observe(frame,templates,accepted,perf_counter())
                     if revealed and (not bottom or tuple(cards(bottom))==revealed):
                         self.session.bottom=revealed
+                        self.session.bottom_proven=seat==0
                         self.session.observed=[set(),set()]
                         if self.live:
                             self.events.write('opening_bottom',ranks=show(revealed),seat=seat)
@@ -1913,14 +2005,16 @@ class Window:
         trace={}
         prior_seat=self.session.seat
         started=perf_counter()
-        quick=self.session.update(frame,remaining=confirmed,instant=True,trace=trace)
+        quick=self.session.update(frame,remaining=confirmed,instant=self.live or not PURE,trace=trace,
+                                  executor=self.analysis if self.live and PURE else None)
         if self.live:
             trace.update(level=self.selected_level(),profile=SEARCH_PROFILE,clock_used=seconds,
                          model=Path(jj_recognition.active_model).name,
                          gaps=self.session.gaps,incomplete=self.session.incomplete)
         if self.live and 'reason' in trace:
             trace['decision_mode']='assisted'
-            trace['quick_ms']=round((perf_counter()-started)*1000)
+            if trace['reason']!='inference_pending':
+                trace.setdefault('quick_ms',round((perf_counter()-started)*1000))
             trace['history']=[[show(m) for m in turn] for turn in self.session.history]
             trace['used_cards']=[show(m) for m in self.session.last]
             trace['used_counts']=self.session.analysis_counts
@@ -1974,8 +2068,12 @@ class Window:
             source='已核对' if confirmed and all(confirmed) else '本地推算'
             if confirmed and not all(confirmed):
                 source='左已核对' if confirmed[0] else '右已核对'
-            if self.counter.estimated:
+            if self.counter.estimated or self.session.gaps:
                 source='待核对'
+            elif PURE and state=='play' and (self.session.decision or {}).get('bottom_conflict'):
+                source='底牌冲突'
+            elif PURE and state=='play' and not self.session.bottom:
+                source='底牌未确认'
             self.status.set(f'第{len(self.session.history)+1}轮 · {source}')
         if state.startswith('bid'):
             self.status.set(('可叫 1–3 分','可叫 2–3 分','仅可叫 3 分')[int(state[-1])-1])
@@ -2049,8 +2147,10 @@ def warm_policy(stop):
         for role in resnet_policy.ORDER:
             if stop.is_set():
                 return
-            fpdou_policy.session(role)
-            if not PURE:
+            session=fpdou_policy.session(role)
+            if PURE:
+                session.run(None,{'x':np.zeros((1,69,4,15),dtype=np.float32)})
+            else:
                 resnet_policy.session(role)
         if not PURE:
             resnet_policy.prepare_gpu(stop)

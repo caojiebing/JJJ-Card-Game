@@ -3,6 +3,8 @@ import csv
 import json
 from collections import Counter, defaultdict
 from io import StringIO
+from math import ceil
+from statistics import median
 
 
 ROLES={0:'地主',1:'地主下家',2:'地主上家'}
@@ -97,6 +99,8 @@ def add_reports(archive):
     groups=defaultdict(Counter)
     missing=Counter()
     issues=Counter()
+    loss_flags=Counter()
+    timings=[]
     for key,deal in deals.items():
         end=deal['end']
         if not end:
@@ -126,8 +130,18 @@ def add_reports(archive):
             # A forced pass cannot distinguish a good policy from a bad one.
             choice=(t.get('legal') or len(scores))>1 and not risky
             comparable=choice and t.get('matched') is not None and (t.get('response_ms') or 0)>=0
+            reason=t.get('decision_reason')
+            if t.get('inference_ms') is not None:
+                timings.append(t['inference_ms'])
             tags=[]
-            for label,flag in [('待核对',risky),('无实出',not actual),('无建议',not final),
+            for label,flag in [('待核对',risky),
+                               ('缺少出牌记录',reason=='missing_history' or t.get('gaps')),
+                               ('牌序冲突',t.get('transition_conflict') or reason=='invalid_transition'),
+                               ('底牌冲突',t.get('bottom_conflict')),
+                               ('底牌更新',t.get('bottom_updated')),
+                               ('补记出牌',t.get('extra_turns') or t.get('recovered') or t.get('repaired')),
+                               ('推理未完成',reason=='inference_pending'),
+                               ('推理失败',reason=='inference_error'),('无实出',not actual),('无建议',not final),
                                ('推演中断',a.get('event')=='cancel'),('推演分歧',a.get('disagreement')),
                                ('建议出现较晚',(t.get('response_ms') or 0)<0),
                                ('建议与实出不同',comparable and not t['matched']),
@@ -161,9 +175,14 @@ def add_reports(archive):
                 t.get('preview_ms'),dict(a.get('exit_risk') or []).get(final),
                 '组合计数' if a.get('exit_basis')=='uniform_splits' else '推演分牌' if a.get('exit_risk') else '',
                 yes(a.get('clock_missing')),a.get('check_trials'),a.get('check_net'),
-                yes(a.get('terminal') or a.get('finish_sample'))])
+                yes(a.get('terminal') or a.get('finish_sample')),t.get('inference_ms')])
         totals.update(count)
         totals[source]+=1
+        if marked=='loss':
+            for label in ('缺少出牌记录','牌序冲突','底牌冲突','推理未完成','推理失败',
+                          '建议出现较晚','建议与实出不同','有替代路线'):
+                if count[label]:
+                    loss_flags[label]+=1
         if marked:
             totals[marked]+=1
             for group,value in [('身份',role),('思考强度',level),('策略',profile),
@@ -190,7 +209,7 @@ def add_reports(archive):
         '决策剩余秒 建议剩余秒 初评ms 建议出现ms 手牌变化ms 变化距建议ms 推演状态 推演原因 推演ms 样本组数 ResNet建议 '
         '推演分歧 改用推演 未采纳原因 建议原评分 实出原评分 推演增益 误差余量 替代路线首手 显示状态 '
         '回合ms 回合结束原因 后续牌序冲突 修复出牌 初评预览ms 建议被对手直接走完风险 风险依据 '
-        '启动时缺倒计时 换策略复核组数 复核候选净胜 模拟至终局',turns))
+        '启动时缺倒计时 换策略复核组数 复核候选净胜 模拟至终局 后台决策ms',turns))
 
     def rate(wins,n):
         return f'{wins}/{n}（{wins/n:.1%}）' if n else '暂无可用样本'
@@ -208,6 +227,19 @@ def add_reports(archive):
         f"建议与实出一致率  {rate(totals['可比较']-totals['建议与实出不同'],totals['可比较'])}",
         '一致率只比较上述有选择、建议和实出均已知且未发现建议晚于手牌变化的回合。实出由牌面推断。',
         f"末次推演中断 {totals['推演中断']} 轮，推演分歧 {totals['推演分歧']} 轮，改用推演 {totals['已改用推演']} 轮。"])
+    lines.extend(['','实战输入与响应',
+        f"缺少出牌记录 {totals['缺少出牌记录']} 轮，牌序冲突 {totals['牌序冲突']} 轮，补记出牌 {totals['补记出牌']} 轮。",
+        f"底牌更新 {totals['底牌更新']} 轮，底牌冲突 {totals['底牌冲突']} 轮。",
+        f"推理未完成 {totals['推理未完成']} 轮，推理失败 {totals['推理失败']} 轮。"])
+    if timings:
+        timings.sort()
+        n=len(timings)
+        lines.append(f'纯模型后台决策 {n} 轮，中位数 {median(timings):g} ms，95% 在 {timings[ceil(n*.95)-1]} ms 内完成。')
+    if totals['loss']:
+        lines.extend(['',f"人工确认负局排查（共 {totals['loss']} 局，同局可有多项，不能据此认定输牌原因）"])
+        lines.extend(f'{label}  {n} 局' for label,n in loss_flags.most_common())
+        if not loss_flags:
+            lines.append('未发现上述异常或分歧。')
     for (level,status,reason),n in missing.most_common(5):
         lines.append(f'有选择但无建议 · {level} · {status} · {reason}  {n} 轮')
     for issue,n in issues.most_common(5):

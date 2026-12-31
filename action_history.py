@@ -37,6 +37,7 @@ def valid_transition(last,rows,current):
 class ActionTrail:
     def __init__(self):
         self.completed=[]
+        self.snapshots=[]
         self.visible=None
         self.hint=None
 
@@ -61,6 +62,33 @@ class ActionTrail:
                 if old_hand==hand and old_left==left and old_right:
                     return
             self.visible=(hand,left,right,sizes)
+            if sizes and all(sizes) and self.visible not in self.snapshots:
+                self.snapshots.append(self.visible)
+
+    def missed_pass(self,last,current,sizes,remaining):
+        """Prove one skipped forced pass even if the table never went blank."""
+        if not sizes or not remaining or not all(remaining):
+            return
+        hand,left,right=current
+        if Counter(hand)-Counter(last[0]):
+            return
+        # Counts immediately before the two currently visible actions.
+        expected=(remaining[0]+len(left),remaining[1]+len(right))
+        if expected==sizes:
+            return
+        lost=sorted((Counter(last[0])-Counter(hand)).elements())
+        candidates=[]
+        for before,l,r,digits in self.snapshots:
+            if (before!=hand or digits!=expected or
+                    digits!=(sizes[0]-len(l),sizes[1]-len(r))):
+                continue
+            if legal(tuple(before),tuple(l or r))!=((),):
+                continue
+            rows=[(last[2],last[1],lost),(r,l,[])]
+            if valid_transition(last,rows,current) and rows not in candidates:
+                candidates.append(rows)
+        if len(candidates)==1:
+            return candidates[0]
 
     def build(self,last,current,sizes):
         """Commit only action sequences supported by stable table transitions."""
