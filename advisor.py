@@ -9,7 +9,8 @@ if __name__=='__main__':
     from multiprocessing import freeze_support
     freeze_support()
 
-SEARCH_PROFILE='secure' if '--experimental-search' in sys.argv else 'classic'
+SEARCH_PROFILE=('verified' if '--verified-search' in sys.argv else
+                'secure' if '--experimental-search' in sys.argv else 'classic')
 
 import tkinter as tk
 import advisor_theme as theme
@@ -413,7 +414,7 @@ class Advisor:
             try:
                 move=suggest(h,l,r,seat,self.history,bar,remaining,
                              plan=self.plan if instant else None,trace=trace,bottom=self.bottom,blend=use_blend(MODEL_NAME,seat),
-                             secure=SEARCH_PROFILE in ('classic','secure') and not self.gaps and not self.incomplete)
+                             secure=SEARCH_PROFILE in ('classic','verified','secure') and not self.gaps and not self.incomplete)
                 message=display_move(move)
             except HistoryConflict:
                 # Never delete a committed turn just to make an OCR conflict disappear.
@@ -944,7 +945,7 @@ class Window:
         self.loss_stop.set()
         token=self.loss_stop=Event()
         def replay():
-            if SEARCH_PROFILE in ('classic','secure'):
+            if SEARCH_PROFILE in ('classic','verified','secure'):
                 try:
                     regression_cases.archive(rows,self.events.directory/'loss_cases.jsonl')
                 except OSError:
@@ -1508,7 +1509,7 @@ class Window:
             reason=data.get('reason')
             different=display_move(move)!=self.session.message
             data['disagreement']=comparison!=self.session.message and reason in (
-                'improved','endgame','forced_finish','uncertain','reply_conflict')
+                'improved','endgame','forced_finish','uncertain','reply_conflict','unverified')
             enough_time=not self.live or timely_search(data,self.latest_seconds,self.search_ms())
             blockers=[name for name,blocked in (
                 ('reason',reason not in ('improved','endgame','forced_finish')),
@@ -1527,7 +1528,7 @@ class Window:
                 if different and not changed:
                     self.completed_report.pop('continuation',None)
                 self.show_model(self.completed_report)
-            status={'few_samples':'样本不足','incomplete':'未算完','reply_conflict':'复核保留初评'}.get(reason,note)
+            status={'few_samples':'样本不足','incomplete':'未算完','reply_conflict':'复核保留初评','unverified':'复核不足，保留初评'}.get(reason,note)
             if data['disagreement'] or '快答' in status or '初评' in status:
                 status='推演结束'
             self.progress.set(f'{status} · {self.search_ms()/1000:.1f} 秒')

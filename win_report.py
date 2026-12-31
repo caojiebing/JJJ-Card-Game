@@ -167,6 +167,8 @@ def add_reports(archive):
             totals[marked]+=1
             for group,value in [('身份',role),('思考强度',level),('策略',profile),
                     ('记录质量','有待核对回合' if count['待核对'] else '未发现异常'),
+                    ('初评模型',combined(t.get('model_version') for t in rows)),
+                    ('改用推演','有改牌' if count['已改用推演'] else '无改牌'),
                     ('推演','有中断' if count['推演中断'] else '未记录中断'),
                     ('建议与实出','无法比较' if not count['可比较'] else
                      '出现不一致' if count['建议与实出不同'] else '可比较回合均一致')]:

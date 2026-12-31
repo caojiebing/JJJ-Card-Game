@@ -995,6 +995,10 @@ def confirm_change(info,seat,choices,rows,count,depth,deadline,stop,pool):
 
 def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',sample_cap=None):
     """Only score complete paired trials, using identical deals across choices."""
+    requested=profile
+    verified=profile=='verified'
+    if verified:
+        profile='classic'
     precise=profile=='classic' and level==4
     live_policy=profile in ('classic','legacy1014') and level>=2
     if profile in ('legacy1013','legacy1014'):
@@ -1026,7 +1030,7 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',s
         budget=min(budget,max(0.,seconds))
     known=tuple(info.three_landlord_cards or ())
     if trace is not None:
-        trace.update(budget=budget,known=show(known),profile=profile)
+        trace.update(budget=budget,known=show(known),profile=requested)
     moves=info.legal_actions
     original=show(moves[base]) or '不出'
     if trace is not None:
@@ -1242,8 +1246,14 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',s
     # Only reserve time once the first pass can actually qualify for a check.
     # Slow machines and full enumerations keep the entire original deadline.
     check=precise and finish_sample and challenger is not None and limit>=64
+    if verified and not full:
+        # A horizon scan may nominate a challenger. Keep time for replies
+        # from an independent policy, even at normal desktop depth.
+        check=True
     if check:
         check_min=96 if trace and trace.get('clock_missing') else 64
+        if verified:
+            check_min=24
         check_start=deadline-min(.55,budget*.17)
         if trace is not None:
             trace['check_budget']=round(deadline-check_start,3)
@@ -1452,7 +1462,7 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',s
             labels=[labels[0],labels[leader]]
             finish_sample=True
             depth=3*(len(info.player_hand_cards)+sum(sizes))
-            rows=sampled_deals(pools,sizes,seat,known,limit,evidence)
+            rows=sampled_deals(pools,sizes,seat,known,limit,evidence,seed=6902)
             if trace is not None:
                 trace.update(control_check=True,screen_trials=trials,focus=labels,
                              finish_sample=True,depth=depth)
@@ -1462,7 +1472,8 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',s
                 exits=np.zeros(2)
             totals=np.zeros(2)
             squared=np.zeros(2)
-            for (right,left,_),outcomes,_ in _ordered_trials(rows,info,seat,choices,depth,deadline,stop,
+            replay_deadline=check_start if verified else deadline
+            for (right,left,_),outcomes,_ in _ordered_trials(rows,info,seat,choices,depth,replay_deadline,stop,
                                                  False,pool,[limit],optimized=True):
                 trials+=1
                 if threatened:
@@ -1567,6 +1578,9 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',s
                 gain=float(means[k]-means[0])
                 if trace is not None:
                     trace.update(criterion='block_exit',selected=labels[k])
+    if verified and not full and reason=='improved' and (
+            not finish_sample or trials<check_min or stop.is_set()):
+        reason='unverified'
     if check and reason=='improved' and trials>=check_min and not stop.is_set():
         count=64 if threatened or short_partner or moves[choices[best]] in bombs else 48
         checks=sampled_deals(pools,sizes,seat,known,count,evidence,seed=101501)
@@ -1577,6 +1591,8 @@ def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',s
         # original move. A timeout alone is not evidence of a reversal.
         if n>=24 and net<0:
             reason='reply_conflict'
+        elif verified and (n<24 or net<=0 or stop.is_set()):
+            reason='unverified'
     if trace is not None:
         trace.update(reason=reason,gain=gain,margin=float(margin),
                      means=[(show(moves[j]) or '不出',float(v)) for j,v in zip(choices,means)])

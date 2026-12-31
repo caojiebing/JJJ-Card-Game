@@ -92,6 +92,7 @@ def simulate(seed,profile,cap,seconds,level=2):
                              landlord_up=sorted(deck[37:]),three_landlord_cards=bottom.copy()))
     times=[]
     searches=slow=insufficient=errors=0
+    changes=Counter()
     while not game.game_over:
         info=game.game_infoset
         role=info.player_position
@@ -117,13 +118,16 @@ def simulate(seed,profile,cap,seconds,level=2):
             sizes=tuple(info.num_cards_left_dict[e.ROLES[i]] for i in (seat-1,(seat+1)%3))
             plans=[]
             answer=e.suggest(info.player_hand_cards,left,right,seat,hist,bar,sizes,
-                             bottom=bottom,plan=plans,blend=blend,secure=profile in ('classic','secure','legacy1013','legacy1014'))
+                             bottom=bottom,plan=plans,blend=blend,secure=profile in ('classic','verified','secure','legacy1013','legacy1014'))
             if plans and profile!='fast':
                 report={}
                 searches+=1
+                initial=answer
                 answer,_=e.deepen(plans[0],level,Event(),report,seconds,profile=profile,sample_cap=cap)
                 insufficient+=report.get('mode')=='sample' and report['trials']<24
                 errors+='resnet_error' in report
+                if answer!=initial:
+                    changes[report.get('criterion') or report.get('reason','unknown')]+=1
             move=[] if answer in ('不出','要不起') else e.cards(answer)
             if move not in moves:
                 raise ValueError((seed,role,answer,moves))
@@ -134,7 +138,7 @@ def simulate(seed,profile,cap,seconds,level=2):
         game.step(None,move)
     win=int((game.winner=='landlord')==(seat==0))
     score=(2*win-1)*(2 if seat==0 else 1)*(2**game.bomb_num)
-    return win,score,times,searches,slow,insufficient,errors
+    return win,score,times,searches,slow,insufficient,errors,dict(changes)
 
 
 def pair(args):
@@ -191,7 +195,12 @@ def paired_stats(rows, profiles):
             n=gained+lost
             tail=sum(math.comb(n,k) for k in range(min(gained,lost)+1))
             wins=sum(v[0] for v in values)
-            yield dict(role=role,profile=name,games=len(group),wins=wins,
+            changed=[v for v in values if v[7]]
+            reasons=Counter()
+            for v in changed:
+                reasons.update(v[7])
+            yield dict(changes=dict(reasons),changed_games=len(changed),
+                       changed_wins=sum(v[0] for v in changed),role=role,profile=name,games=len(group),wins=wins,
                        win_pct=round(100*wins/len(group),3),gained=gained,lost=lost,
                        delta_pp=round(100*(gained-lost)/len(group),3),
                        paired_p=min(1.,2*tail/(1<<n)),
@@ -208,7 +217,7 @@ def evaluate():
     parser.add_argument('count',type=int)
     parser.add_argument('mode',choices=['deep','resnet','paired'])
     parser.add_argument('seed',type=int,nargs='?',default=0)
-    parser.add_argument('--profiles',nargs='+',choices=['wp','role','role-classic','fpdou','blend','blend-classic','resnet-only','fast','classic','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
+    parser.add_argument('--profiles',nargs='+',choices=['wp','role','role-classic','fpdou','blend','blend-classic','resnet-only','fast','classic','verified','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--level',type=int,choices=(1,2,4),default=2)
     parser.add_argument('--cap',type=int)
