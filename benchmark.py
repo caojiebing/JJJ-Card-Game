@@ -75,11 +75,19 @@ def play(seed):
     return seat,game(False),game(True)
 
 
-def simulate(seed,profile,cap,seconds,level=2):
+def resolve_policy(profile,seat):
     if profile=='role':
-        profile='blend' if e.use_blend(e.ROLE_MODEL,seed%3) else 'fpdou'
-    blend=profile=='blend-classic' or (profile=='role-classic' and e.use_blend(e.ROLE_MODEL,seed%3))
-    if profile in ('blend-classic','role-classic'):
+        return 'blend' if e.use_blend(e.ROLE_MODEL,seat) else 'fpdou'
+    return profile
+
+
+def simulate(seed,profile,cap,seconds,level=2):
+    profile=resolve_policy(profile,seed%3)
+    blend=profile=='blend-classic'
+    if profile in ('role-classic','role-verified'):
+        blend=e.use_blend(e.ROLE_MODEL,seed%3)
+        profile=profile.removeprefix('role-')
+    elif blend:
         profile='classic'
     from threading import Event
     from time import perf_counter
@@ -148,8 +156,7 @@ def pair(args):
     results=[]
     cache={}
     for p in profiles:
-        if p=='role':
-            p='blend' if e.use_blend(e.ROLE_MODEL,seed%3) else 'fpdou'
+        p=resolve_policy(p,seed%3)
         if p not in cache:
             result=simulate(seed,p,*settings)
             if p in ('fpdou','blend'):
@@ -217,7 +224,7 @@ def evaluate():
     parser.add_argument('count',type=int)
     parser.add_argument('mode',choices=['deep','resnet','paired'])
     parser.add_argument('seed',type=int,nargs='?',default=0)
-    parser.add_argument('--profiles',nargs='+',choices=['wp','role','role-classic','fpdou','blend','blend-classic','resnet-only','fast','classic','verified','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
+    parser.add_argument('--profiles',nargs='+',choices=['wp','role','role-classic','role-verified','fpdou','blend','blend-classic','resnet-only','fast','classic','verified','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--level',type=int,choices=(1,2,4),default=2)
     parser.add_argument('--cap',type=int)
@@ -236,6 +243,8 @@ def evaluate():
         parser.error(f'count >= 1, 24 <= cap <= {limit}, 0 < seconds <= {budget}')
     profiles=a.profiles or dict(deep=['fast','classic'],resnet=['classic','dual'],
                                 paired=['classic','combined'])[a.mode]
+    if len(set(profiles))!=len(profiles):
+        parser.error('choose distinct profiles')
     print(vars(a),profiles,flush=True)
     seeds=range(a.seed,a.seed+a.count)
     done=checkpoint(a.resume,profiles,a.cap,a.seconds,a.level) if a.resume else {}
