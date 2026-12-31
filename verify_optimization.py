@@ -92,10 +92,26 @@ def splits():
             assert all(sorted(r+l)==list(pool) for r,l,w in actual)
 
 
+def auctions():
+    import bidding
+    import evaluate_bids
+    h=e.cards('DX22AAKKQQJJ99887')
+    weak=e.cards('33445566778899TJK')
+    with patch.object(bidding,'probability',return_value=.72):
+        assert bidding.choose(h,3,'wp')==3
+        assert bidding.choose(h,3,'guarded')==0
+        assert bidding.choose(h,2,'guarded')==2
+    with patch.object(bidding,'coefficients',side_effect=OSError):
+        assert bidding.choose(h,2,'guarded')==e.bid_score(h,2)
+    stats=evaluate_bids.compare([(h,3,[],4),(h,1,[],-2),(weak,3,[],16)])
+    assert stats['legacy']==dict(eligible=3,calls=2,landlord=2,wins=1,net_units=6,loss_units=6)
+
+
 if __name__=='__main__':
     profiles()
     check_replies()
     feeds()
     counters()
     splits()
+    auctions()
     print('Policy checks OK')

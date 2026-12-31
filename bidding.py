@@ -34,7 +34,7 @@ def probability(hand,minimum,weights):
     return 1/(1+math.exp(-z))
 
 
-def recommend(hand,minimum,trace=None,*,points=False):
+def recommend(hand,minimum,trace=None,*,points=False,guarded=False):
     legacy=bid_score(hand,minimum)
     try:
         p=probability(hand,minimum,coefficients())
@@ -43,7 +43,22 @@ def recommend(hand,minimum,trace=None,*,points=False):
             trace['bid_fallback']=True
         return legacy
     thresholds=(.50,.53,.56) if points else (.52,.60,.70)
+    if guarded:
+        # Require more evidence to raise against an existing bid. Keep the
+        # original single-point cutoff when opening an auction.
+        thresholds=(.52,.60+.025*(minimum-1),.70+.025*(minimum-1))
     score=sum(p>=cutoff for cutoff in thresholds)
     if trace is not None:
         trace.update(prior_high=minimum-1,bid_wp=round(p,4),legacy_bid=legacy)
     return score if score>=minimum else 0
+
+
+def choose(hand,minimum,policy,trace=None):
+    """Keep auction risk independent from the play-search configuration."""
+    if trace is not None:
+        trace['bid_policy']=policy
+    if policy=='legacy':
+        return bid_score(hand,minimum)
+    if policy not in ('wp','points','guarded'):
+        raise ValueError('Unknown bid policy')
+    return recommend(hand,minimum,trace,points=policy=='points',guarded=policy=='guarded')

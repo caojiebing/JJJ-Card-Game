@@ -50,6 +50,7 @@ from review import Review, pending
 from train_jj import retrain
 
 BLEND_WP='--blend-wp' in sys.argv
+BID_POLICY=next((p for p in ('guarded','wp','points','legacy') if '--bid-'+p in sys.argv),None)
 MODEL_NAME=BLEND_MODEL if BLEND_WP else (ROLE_MODEL if '--role-wp' in sys.argv else 'FPDou WP')
 APP_TITLE=f'出牌助手 V{VERSION} · {MODEL_NAME}'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
 
@@ -271,8 +272,9 @@ class Advisor:
                 return '识别中'
             try:
                 minimum=int(state[-1])
-                score=(bidding.recommend(cards(hand),minimum,trace,points=SEARCH_PROFILE in ('points','control','planning','tempo','team','secure'))
-                       if SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure') else bid_score(cards(hand),minimum))
+                policy=BID_POLICY or ('points' if SEARCH_PROFILE in ('points','control','planning','tempo','team','secure')
+                                      else 'wp' if SEARCH_PROFILE=='combined' else 'legacy')
+                score=bidding.choose(cards(hand),minimum,policy,trace)
             except ValueError:
                 self.previous=None
                 return '请核对叫分手牌'
