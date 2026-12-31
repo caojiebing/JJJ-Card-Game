@@ -9,7 +9,11 @@ if __name__=='__main__':
     from multiprocessing import freeze_support
     freeze_support()
 
-PURE='--pure-fpdou' in sys.argv
+# A double-click on the packaged app selects the original FPDou policy.
+# Keep source imports and explicit search launchers on their existing paths.
+SEARCH_FLAGS={'--classic-search','--verified-search','--experimental-search','--role-wp','--blend-wp'}
+PURE='--pure-fpdou' in sys.argv or (
+    getattr(sys,'frozen',False) and SEARCH_FLAGS.isdisjoint(sys.argv[1:]))
 SEARCH_PROFILE=('pure' if PURE else 'verified' if '--verified-search' in sys.argv else
                 'secure' if '--experimental-search' in sys.argv else 'classic')
 

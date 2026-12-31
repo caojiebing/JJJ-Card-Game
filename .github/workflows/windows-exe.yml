@@ -52,7 +52,25 @@ jobs:
           if (!$spec) { throw 'No versioned spec found' }
           python -m PyInstaller --noconfirm $spec.Name
 
-      - name: Check packaged recognition and search
+      - name: Verify double-click opens pure FPDou
+        timeout-minutes: 2
+        run: |
+          $exe = Get-Item dist/JJAdvisor-*.exe
+          $app = Start-Process -FilePath $exe.FullName -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          # PyInstaller's one-file bootloader starts a child that owns the Tk window.
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            Start-Sleep -Milliseconds 500
+            $window = Get-Process -Name $exe.BaseName -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq $exe.FullName -and $_.MainWindowTitle -like '*纯 FPDou WP*' } |
+              Select-Object -First 1
+          } until ($window -or $app.HasExited -or (Get-Date) -gt $deadline)
+          if (!$window) { throw 'Default EXE did not show the pure FPDou window' }
+          Write-Host $window.MainWindowTitle
+          $window.CloseMainWindow()
+          if (!$app.WaitForExit(30000)) { throw 'Default EXE did not close' }
+
+      - name: Check packaged recognition and default decisions
         run: |
           $exe = @(Get-ChildItem dist/JJAdvisor-*.exe)
           if ($exe.Count -ne 1) { throw 'Expected one executable' }
@@ -64,9 +82,10 @@ jobs:
           $exe = Get-Item dist/JJAdvisor-*.exe
           $modes = @{
             "pure" = "--pure-fpdou"
+            "classic" = "--classic-search"
             "role" = "--role-wp"
             "verified" = "--verified-search"
-            "bid-wp" = "--bid-wp"
+            "bid-wp" = "--classic-search --bid-wp"
             "combined" = "--role-wp --verified-search --bid-wp"
           }
           foreach ($mode in $modes.Keys) {
@@ -77,8 +96,8 @@ jobs:
           $arguments = '--check-search ' + $modes['combined']
           $check = Start-Process -FilePath $exe.FullName -ArgumentList $arguments -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
           if ($check.ExitCode -ne 0) { throw "Combined self-test failed with exit code $($check.ExitCode)" }
-          $pure = Start-Process -FilePath $exe.FullName -ArgumentList '--check-search --pure-fpdou' -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
-          if ($pure.ExitCode -ne 0) { throw "Pure self-test failed with exit code $($pure.ExitCode)" }
+          $classic = Start-Process -FilePath $exe.FullName -ArgumentList '--check-search --classic-search' -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+          if ($classic.ExitCode -ne 0) { throw "Classic self-test failed with exit code $($classic.ExitCode)" }
           Get-ChildItem dist -File | Select-Object Name,Length
 
       - uses: actions/upload-artifact@v4

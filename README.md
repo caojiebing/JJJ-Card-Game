@@ -4,18 +4,19 @@
 
 ### Windows 试用
 
-进入 [GitHub Actions](https://github.com/caojiebing/JJJ-Card-Game/actions/workflows/windows-exe.yml)，选择 `feat/fpdou` 分支成功的构建，在 Artifacts 下载并完整解压。EXE 和 CMD 文件放在同一目录。每次试用先退出已开的助手。
+进入 [GitHub Actions](https://github.com/caojiebing/JJJ-Card-Game/actions/workflows/windows-exe.yml)，选择 `feat/fpdou` 分支成功的构建，在 Artifacts 下载并完整解压。**直接双击 EXE 即可使用纯 FPDou 出牌，窗口标题显示「纯 FPDou WP」。无需运行 CMD。** 使用其他模式时请将 CMD 和 EXE 放在同一目录。每次试用先退出已开的助手。
 
 | 启动文件 | 源码参数 | 影响范围 |
 |---|---|---|
-| `JJAdvisor-v10.15-FPDou-test.exe` | 无 | 默认 FPDou WP、原叫分规则、经典推演 |
+| `JJAdvisor-v10.15-FPDou-test.exe` | 无（EXE） | 默认纯 FPDou WP，保留原叫分规则、识牌、记牌和日志 |
+| `classic.cmd` | `--classic-search` | 经典推演，沿用之前的 EXE 默认策略 |
 | `pure.cmd` | `--pure-fpdou` | 纯 FPDou WP，取原模型最高分合法动作，禁用选牌规则、融合和后台推演，保留叫分、画面核对与日志 |
 | `role.cmd` | `--role-wp` | 地主取 FPDou 与 DouZero WP 各 50%，农民沿用 FPDou |
 | `verified.cmd` | `--verified-search` | 抽样推演改牌前要求推至终局，并用另一批分牌和 ResNet 前三步应对复核，至少 24 组且净胜为正。超时或证据不足保留初评。完整枚举和确定收尾单独处理 |
-| `bid-wp.cmd` | `--bid-wp` | 用叫分前 17 张手牌和最低可叫分估计胜率 |
+| `bid-wp.cmd` | `--classic-search --bid-wp` | 用叫分前 17 张手牌和最低可叫分估计胜率 |
 | `combined.cmd` | `--role-wp --verified-search --bid-wp` | 同时启用以上三项，用于联合试验 |
 
-建议先用 EXE，再单独试一个开关。所有模式都检查余牌张数和点数上限。纯模型模式跳过队友收尾捷径，只有一个合法动作时直接使用它。额外参数包括全角色融合 `--blend-wp`、偏向高分的 `--bid-points`、已有叫分时提高加叫门槛的 `--bid-guarded` 和原有叫分规则 `--bid-legacy`。每类只选一项。融合前将 DouZero 分数限制到 [-1, 1]。
+直接从源码运行 `python advisor.py` 仍用经典推演，使用 `python advisor.py --pure-fpdou` 可复现 EXE 双击效果。所有模式都检查余牌张数和点数上限。纯模型模式跳过队友收尾捷径，只有一个合法动作时直接使用它。额外参数包括全角色融合 `--blend-wp`、偏向高分的 `--bid-points`、已有叫分时提高加叫门槛的 `--bid-guarded` 和原有叫分规则 `--bid-legacy`。每类只选一项。融合前将 DouZero 分数限制到 [-1, 1]。
 
 ### 与论文基线对照
 
@@ -137,7 +138,7 @@ control、points 和 combined 分别用于对照 V10.2、V10.1、V10.0。深度�
 
 实验叫分沿用原模型，将一至三分的胜率阈值设为 50%、53%、56%。可用 evaluate_bid101.py 比较独立牌局，按叫分乘胜负记分，未叫按零计。该指标不能代表平台结算。
 
-默认保留 V9.6 策略。运行 `dist\JJAdvisor-v10.6.exe --experimental-search` 启用实验推演，关闭后正常启动即可恢复。深度及以上档位在两模型首选不一致时加入 ResNet 前三候选，每四组分牌复核一组。首选一致时不再添加额外候选，每八组复核一组。复核时前三步由 ResNet 选牌，三步相同则复用 WP 结果，出现分歧则继续推演。双方都按相同胜负或 WP 叶节点评价。完整历史下按敌方过牌、后续出牌与时间远近调整分牌概率。残局穷举不加权。
+经典推演保留 V9.6 策略。运行 `dist\JJAdvisor-v10.6.exe --experimental-search` 启用实验推演，关闭后正常启动即可恢复。深度及以上档位在两模型首选不一致时加入 ResNet 前三候选，每四组分牌复核一组。首选一致时不再添加额外候选，每八组复核一组。复核时前三步由 ResNet 选牌，三步相同则复用 WP 结果，出现分歧则继续推演。双方都按相同胜负或 WP 叶节点评价。完整历史下按敌方过牌、后续出牌与时间远近调整分牌概率。残局穷举不加权。
 
 ```powershell
 .\.venv\Scripts\python.exe -B verify_v106.py
@@ -250,7 +251,7 @@ python -m pip install winrt-Windows.Media.Ocr winrt-Windows.Graphics.Imaging win
 pyinstaller JJAdvisor-v10.15.spec
 ```
 
-产物为 `dist\JJAdvisor-v10.15-FPDou-test.exe`，内置模型、ONNX Runtime、OpenVINO GPU 运行库与许可文件，目标机器无需 Python 环境。`--check-ocr` 检查本机中文 OCR 能否执行。`--check-search` 自检两套识牌权重和出牌推演，退出码 0 表示通过。`--check-gpu` 独立检查硬件适配，0 表示两条路径均可用，1 表示识牌使用 CPU，2 表示至少一个角色未启用 GPU，3 表示两项同时出现。CPU 回退不影响正常启动。
+产物为 `dist\JJAdvisor-v10.15-FPDou-test.exe`，内置模型、ONNX Runtime、OpenVINO GPU 运行库与许可文件，目标机器无需 Python 环境。`--check-ocr` 检查本机中文 OCR 能否执行。`--check-search` 自检两套识牌权重和当前出牌模式，退出码 0 表示通过。`--check-gpu` 独立检查硬件适配，0 表示两条路径均可用，1 表示识牌使用 CPU，2 表示至少一个角色未启用 GPU，3 表示两项同时出现。CPU 回退不影响正常启动。
 
 ## 目录结构
 
