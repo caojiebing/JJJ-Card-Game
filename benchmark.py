@@ -84,7 +84,7 @@ def resolve_policy(profile,seat):
 def simulate(seed,profile,cap,seconds,level=2):
     profile=resolve_policy(profile,seed%3)
     blend=profile=='blend-classic'
-    if profile in ('role-classic','role-verified'):
+    if profile in ('role-classic','role-verified','role-initial'):
         blend=e.use_blend(e.ROLE_MODEL,seed%3)
         profile=profile.removeprefix('role-')
     elif blend:
@@ -126,11 +126,16 @@ def simulate(seed,profile,cap,seconds,level=2):
             sizes=tuple(info.num_cards_left_dict[e.ROLES[i]] for i in (seat-1,(seat+1)%3))
             plans=[]
             answer=e.suggest(info.player_hand_cards,left,right,seat,hist,bar,sizes,
-                             bottom=bottom,plan=plans,blend=blend,secure=profile in ('classic','verified','secure','legacy1013','legacy1014'))
+                             bottom=bottom,plan=plans,blend=blend,secure=profile in ('initial','finish','classic','verified','secure','legacy1013','legacy1014'))
             # The budget is end-to-end. Keep a small scheduling margin and
             # never score an override that missed the simulated deadline.
             remaining=seconds-(perf_counter()-start)-min(.05,.05*seconds)
-            if plans and profile!='fast' and remaining>0:
+            if plans and profile=='finish':
+                initial=answer
+                answer=e.finish_only(plans[0],Event(),seconds=min(.08,max(0.,remaining)))
+                if answer!=initial:
+                    changes['forced_finish']+=1
+            if plans and profile not in ('fast','initial','finish') and remaining>0:
                 report={}
                 searches+=1
                 initial=answer
@@ -229,7 +234,7 @@ def evaluate():
     parser.add_argument('count',type=int)
     parser.add_argument('mode',choices=['deep','resnet','paired'])
     parser.add_argument('seed',type=int,nargs='?',default=0)
-    parser.add_argument('--profiles',nargs='+',choices=['wp','role','role-classic','role-verified','fpdou','blend','blend-classic','resnet-only','fast','classic','verified','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
+    parser.add_argument('--profiles',nargs='+',choices=['wp','role','role-classic','role-verified','fpdou','blend','blend-classic','resnet-only','fast','initial','role-initial','finish','classic','verified','legacy1013','legacy1014','dual','history','combined','points','control','planning','streaks','tempo','team','secure'])
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--level',type=int,choices=(1,2,4),default=2)
     parser.add_argument('--cap',type=int)

@@ -1,0 +1,65 @@
+name: Compare FPDou decision policies
+on:
+  push:
+    branches: ['feat/fpdou']
+    paths: ['.github/workflows/fpdou-policies.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 onnxruntime==1.32.0
+      - run: |
+          python benchmark.py 500 paired $((960000 + 500 * ${{ matrix.shard }})) \
+            --profiles fpdou initial role-initial finish --resume outcomes-${{ matrix.shard }}.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-${{ matrix.shard }}
+          path: outcomes-*.jsonl
+          retention-days: 14
+  summarize:
+    needs: compare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: outcomes-*
+          merge-multiple: true
+      - run: |
+          python -m pip install numpy==2.2.6 onnxruntime==1.32.0
+          python - <<'PY'
+          import benchmark as b
+          import os
+          profiles=['fpdou','initial','role-initial','finish']
+          rows=[]
+          for i in range(6):
+              rows.extend(b.checkpoint(b.Path(f'outcomes-{i}.jsonl'),profiles,320,2.6).items())
+          assert [s for s,_ in rows]==list(range(960000,963000))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+              for stats in b.paired_stats(rows,profiles):
+                  print(b.json.dumps(stats),file=out)
+                  if stats['role']=='all':
+                      print('::notice::'+b.json.dumps(stats))
+              paired=[(s,[values[1],values[3]]) for s,values in rows]
+              print('::notice::finish vs initial '+b.json.dumps(list(b.paired_stats(paired,['initial','finish']))[-1]))
+          PY

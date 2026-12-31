@@ -1040,6 +1040,24 @@ def confirm_change(info,seat,choices,rows,count,depth,deadline,stop,pool):
     return n,net
 
 
+def finish_only(plan,stop,*,seconds=.08):
+    """Compare the immediate desktop answer with proven finishes only."""
+    info,seat,pools,sizes,base,values=plan
+    moves=info.legal_actions
+    original=show(moves[base]) or '不出'
+    if seconds<=0 or stop.is_set():
+        return original
+    deadline=perf_counter()+seconds
+    if len(info.player_hand_cards)<=10:
+        win=closing_move(info.player_hand_cards,[moves[base]]+moves,pools)
+        if win and not stop.is_set() and perf_counter()<deadline:
+            return show(win)
+    proof=secure_finish.prove(plan,deadline,stop)
+    if proof and not stop.is_set() and perf_counter()<deadline:
+        return show(moves[proof[0]]) or '不出'
+    return original
+
+
 def deepen(plan,level,stop,trace=None,seconds=None,pool=None,profile='classic',sample_cap=None):
     """Only score complete paired trials, using identical deals across choices."""
     requested=profile
