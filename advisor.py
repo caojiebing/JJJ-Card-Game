@@ -240,6 +240,7 @@ class Advisor:
         self.cancel_score()
         self.counter.clear()
         self.seat=-1
+        self.completed_bid_hand=None
         self.opening=Opening()
         self.history=[]
         self.bottom=()
@@ -340,6 +341,10 @@ class Advisor:
         hand,left,right=values
         preview=(preview_bid and state=='wait' and self.seat<0 and seat<0
                  and len(hand)==17 and not left and not right)
+        if preview and hand==self.completed_bid_hand:
+            # Once the buttons disappear a lower opening bid is misleading.
+            self.previous=None
+            return '等待确认地主'
         if state.startswith('bid') or preview:
             if self.seat>=0:
                 self.reset()
@@ -363,6 +368,7 @@ class Advisor:
                 if trace is not None:
                     trace['bid_preview']=score
                 return f'叫分参考 · 最多 {score} 分' if score else '叫分参考 · 不叫地主'
+            self.completed_bid_hand=hand
             if trace is not None:
                 trace.update(bid_minimum=minimum,bid_suggestion=score)
             return f'建议叫 {score} 分' if score else '建议不叫'

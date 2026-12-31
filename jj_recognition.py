@@ -113,14 +113,23 @@ def yolo_detect(image, threshold=.3):
 
 def combine(area, template, mine, *, auction=False):
     low,high=(43,168) if mine else (34,106)
-    raw=yolo_detect(area,.46)
+    # A bidding hand with a joker used to run the same network twice.
+    # NMS keeps higher scores first, so reuse the low-threshold pass.
+    auction_jokers=auction and template.startswith(('X','D'))
+    if auction_jokers:
+        proposals=yolo_detect(area,.20)
+        raw=[q for q in proposals if q[3]>.46]
+    else:
+        raw=yolo_detect(area,.46)
     hits=[hit for hit in raw if low<=hit[1]<=high]
     predicted=''.join(hit[2] for hit in hits)
     # The tall joker label is often suppressed or swapped by the detector.
     # Verify the ink of the final Chinese character on the card itself.
     if mine and template.startswith(('X','D')) and predicted.lstrip('DX')==template.lstrip('DX'):
         jokers=template[:len(template)-len(template.lstrip('DX'))]
-        positions=[q for q in yolo_detect(area,.20) if q[2] in 'DX' and low<=q[1]<=high]
+        if not auction_jokers:
+            proposals=yolo_detect(area,.20)
+        positions=[q for q in proposals if q[2] in 'DX' and low<=q[1]<=high]
         if len(positions)==len(jokers):
             verified=[]
             for x,y,_,_ in positions:
@@ -233,6 +242,20 @@ def revealed_bottom(table):
     return result
 
 
+def same_auction_hand(area,old,template,result):
+    """Ignore the countdown outside the ranks, never a change of joker ink."""
+    if len(template)!=17 or '?' in template or len(result)!=17 or '?' in result:
+        return False
+    # Compare against the original scored image, never a moving baseline.
+    # Only use this when both readers agree except for verified joker color.
+    if template.lstrip('DX')!=result.lstrip('DX'):
+        return False
+    diff=cv2.absdiff(area[40:245],old[40:245])
+    if template[0] in 'DX' and cv2.norm(diff[:,:240],cv2.NORM_INF)>32:
+        return False
+    return max(cv2.mean(diff)[:3])<=3 and np.count_nonzero(diff>40)<=900
+
+
 class RowCache:
     """One previous crop per seat, owned by the live scan worker."""
     def __init__(self):
@@ -242,7 +265,8 @@ class RowCache:
         key=(active_model,template,auction)
         previous=self.rows.get(index)
         if previous and previous[0]==key and previous[1].shape==area.shape:
-            if cv2.norm(previous[1],area,cv2.NORM_INF)==0:
+            if (cv2.norm(previous[1],area,cv2.NORM_INF)==0
+                    or (auction and same_auction_hand(area,previous[1],template,previous[2]))):
                 return previous[2]
         result=combine(area,template,index==0,auction=auction)
         if key[0]==active_model:

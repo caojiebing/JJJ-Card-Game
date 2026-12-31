@@ -80,8 +80,59 @@ def display(frames):
             app.pool.shutdown()
 
 
+def quick_bid():
+    # The template sees a black joker. Red ink below it proves a big joker.
+    template='X2KJTT99988766553'
+    hand='D'+template[1:]
+    area=np.full((300,1400,3),220,np.uint8)
+    area[140:175,25:55]=(0,0,175)
+    proposals=[(40+i*75,100,c,.98) for i,c in enumerate(template)]
+    cache=jj.RowCache()
+    with patch.object(jj,'yolo_detect',return_value=proposals) as detect:
+        assert cache.read(0,area,template,True)==hand
+        changed=area.copy()
+        changed[:30]=0  # moving countdown
+        changed[70:160,500:520]+=2
+        assert cache.read(0,changed,template,True)==hand
+        assert detect.call_count==1
+        changed[140:175,25:55]=0
+        assert cache.read(0,changed,template,True)==template
+        assert detect.call_count==2
+    game=a.Advisor()
+    for state,expected in [('bid2','建议不叫'),('wait','等待确认地主')]:
+        for _ in range(2):
+            result=game.update((('XAAAKJJJ998885433','',''),-1,state),preview_bid=True)
+        assert result==expected,result
+
+
+def recording(path):
+    """Local optional regression for the two auctions in 20261224_162312.mp4."""
+    video=cv2.VideoCapture(str(path))
+    game=a.Advisor()
+    cache=jj.RowCache()
+    cases={0:'识别中',3:'建议叫 2 分',12:'建议叫 2 分',15:'等待确认地主',
+           90:'识别中',120:'叫分参考 · 最多 1 分',252:'识别中',255:'建议不叫',
+           294:'建议不叫',297:'等待确认地主'}
+    try:
+        for k in range(max(cases)+1):
+            assert video.grab()
+            if k not in cases:
+                continue
+            ok,image=video.retrieve()
+            assert ok
+            with patch.object(a,'capture',return_value=image[339:1193,455:1855]):
+                frame,_,_,_,_,bottom,_=a.scan_window(cache=cache)
+            assert frame[0][0]==('D2KJTT99988766553' if k<90 else 'XAAAKJJJ998885433')
+            message=game.update(frame,preview_bid=not bottom)
+            assert message==cases[k],(k,frame,message)
+    finally:
+        video.release()
+    print('Recorded auctions OK')
+
+
 def check():
     with patch.object(a,'PURE',True),patch.object(a,'SEARCH_PROFILE','pure'),patch.object(a,'BID_POLICY',None):
+        quick_bid()
         frames=recognition()
         for scan,expected in zip(frames,('叫分参考 · 最多 2 分','建议叫 2 分','建议叫 2 分','建议不叫')):
             game=a.Advisor()
@@ -100,3 +151,5 @@ def check():
 
 if __name__=='__main__':
     check()
+    if len(sys.argv)>1:
+        recording(sys.argv[1])
