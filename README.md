@@ -2,9 +2,39 @@
 
 针对 PC 微信「JJ斗地主」小程序窗口（窗口标题 `JJ斗地主`）的 Windows 桌面辅助工具。通过**屏幕截图识别**牌局，给出**叫分 / 出牌建议**，并实时统计余牌、提示潜在炸弹。
 
-本分支桌面版默认用 FPDou WP 对出牌候选评分，保留原叫分策略、ResNet 复核、DouZero WP 模拟和残局求解。运行 `python verify_fpdou.py` 检查三个角色，运行 `python benchmark.py 30 paired 101500 --profiles wp fpdou` 对照独立模型。
+### Windows 试用
 
-双击 dist/JJAdvisor-v10.15-blend.cmd 或运行 python advisor.py --blend-wp 试用融合评分。直接启动 EXE 仍用 FPDou WP。融合模式将 DouZero WP 分数限制到 [-1, 1]，与 FPDou 的胜负期望取平均，再沿用原推演流程。两种模式均只展示最终建议。独立模型可用 --profiles fpdou blend wp 对照，带推演用 --profiles classic blend-classic。
+进入 [GitHub Actions](https://github.com/caojiebing/JJJ-Card-Game/actions/workflows/windows-exe.yml)，选择 `feat/fpdou` 分支成功的构建，在 Artifacts 下载并完整解压。EXE 和 CMD 文件放在同一目录。每次试用先退出已开的助手。
+
+| 启动文件 | 源码参数 | 影响范围 |
+|---|---|---|
+| `JJAdvisor-v10.15-FPDou-test.exe` | 无 | 默认 FPDou WP、原叫分规则、经典推演 |
+| `role.cmd` | `--role-wp` | 地主取 FPDou 与 DouZero WP 各 50%，农民沿用 FPDou |
+| `verified.cmd` | `--verified-search` | 抽样推演改牌前要求推至终局，并用另一批分牌和 ResNet 前三步应对复核，至少 24 组且净胜为正。超时或证据不足保留初评。完整枚举和确定收尾单独处理 |
+| `bid-wp.cmd` | `--bid-wp` | 用叫分前 17 张手牌和最低可叫分估计胜率 |
+| `combined.cmd` | `--role-wp --verified-search --bid-wp` | 同时启用以上三项，用于联合试验 |
+
+建议先用 EXE，再单独试一个开关。所有模式都检查余牌张数和点数上限，并在小残局中验证队友能否接手走完。额外参数包括全角色融合 `--blend-wp`、偏向高分的 `--bid-points`、已有叫分时提高加叫门槛的 `--bid-guarded` 和原有叫分规则 `--bid-legacy`。每类只选一项。融合前将 DouZero 分数限制到 [-1, 1]。
+
+### 可复现的对局评测
+
+在仓库根目录、已安装运行依赖且初始化 `upstream` 后运行。断点文件记录参数、代码和权重摘要，修改策略或代码后请换文件名。新方案调参和最终验证要用互不重叠的种子区间。
+
+```bash
+python verify_optimization.py
+python benchmark.py 3000 paired 600000 --profiles fpdou role --resume build/role.jsonl --report build/role.json
+python benchmark.py 30 paired 700200 --profiles classic verified --seconds .5 --cap 48 --workers 1 --resume build/deep.jsonl --report build/deep.json
+python evaluate_bids.py build/role.jsonl --profile fpdou
+```
+
+- 每个种子固定一副牌，按种子轮换被测座位，另外两家固定用 DouZero WP。纯模型的相同策略复用同一局，限时推演分别运行。机器负载会影响推演深度与耗时。第二条评测仅检查限时推演流程，正式比较请增加对局数并按实际档位设置时间。
+- `fpdou`、`blend`、`role` 和 `wp` 比较纯模型。`classic`、`role-classic`、`verified`、`role-verified` 调用桌面出牌和搜索逻辑，使用准确的牌序与余牌，不模拟截图、玩家操作或倒计时。评测不包含叫分。
+- JSON 逐座位报告胜率、相对首个策略的新增胜局与损失胜局、百分点差、双侧配对检验、平均分、P95 耗时、超时比例和改牌原因。改牌局胜率只用于排查。基础分按地主两份、农民一份，每次炸弹翻倍。
+- 叫分评测只取被测座位为地主的记录，轮换叫分顺序，其余两家按原规则出价。竞得时计算叫分乘含炸弹倍数的分值，没叫或被超叫记零。未计入当农民的收益、春天或平台其他加倍规则。
+
+### 真实败局复盘
+
+F11 标记胜负，导出操作记录后执行 `python train_loss_mix.py 操作记录.zip`。只接收人工标负、牌序可靠、实出与建议一致且有多种出法的残局。按局号划分训练和留出集，同一局各轮合计一票。用完整分牌的残局求解结果比较每个座位的五档 DouZero 权重。报告中的 regret 表示相对最优首手少赢的加权分牌比例。双方明牌求解与实战存在差异。缺少训练局或留出局时输出 `insufficient_data`。脚本只输出候选权重和验证指标，不写回模型。启用前还需在独立完整牌局中验证。
 
 权重来自 [AtaraxosAI 评测脚本](https://github.com/AtaraxosAI/doudizhu/blob/HEAD/scripts/install-fpdou.sh) 引用的 [FPDou 压缩包](https://drive.google.com/file/d/12NyPl7aOivItoPMnNei2A-F0KMHVsa-U/view)，附带 Apache-2.0 许可，见 `data/FPDOU-LICENSE.txt`。将包内 `checkpoints/final/*_weights.ckpt` 放入 `build/` 后可用 `export_fpdou.py` 校验哈希、导出 ONNX 并比对输出（构建使用 torch 2.8、onnx 1.18、onnxruntime）。`fpdou_policy.py` 只编码公开信息，省略训练用的全信息输入。
 

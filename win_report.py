@@ -60,6 +60,7 @@ def collect(archive):
                     if not deal['bids'] or deal['bids'][-1]!=bid:
                         deal['bids'].append(bid)
                     deal['bid_hand']=r['frame'][0][0]
+                    deal['bid_policy']=r.get('bid_policy')
                 elif event=='deal_end':
                     deal['end']=r
                     for row in r.get('review',[]):
@@ -167,6 +168,7 @@ def add_reports(archive):
             totals[marked]+=1
             for group,value in [('身份',role),('思考强度',level),('策略',profile),
                     ('记录质量','有待核对回合' if count['待核对'] else '未发现异常'),
+                    ('叫分策略',deal.get('bid_policy') or '未记录'),
                     ('初评模型',combined(t.get('model_version') for t in rows)),
                     ('改用推演','有改牌' if count['已改用推演'] else '无改牌'),
                     ('推演','有中断' if count['推演中断'] else '未记录中断'),

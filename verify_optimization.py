@@ -58,6 +58,32 @@ def feeds():
     assert test(2,'56K','33339',(1,4),'333') is None
 
 
+def verify_feed_outcomes():
+    """Compare every claimed handoff in a small state space to minimax."""
+    from collections import Counter
+    from itertools import combinations_with_replacement
+    from types import SimpleNamespace
+
+    checked=hits=0
+    hand=(4,6,6)
+    for seat in (1,2):
+        for pool in combinations_with_replacement((3,5,7,9),3):
+            for left,right in (([],[]),([3],[]),([],[3]),([5],[3])):
+                for sizes in ((1,2),(2,1)):
+                    for known in ((),(pool[0],),(pool[-1],)):
+                        if Counter(pool+hand+tuple(left+right))-e.DECK:
+                            continue
+                        checked+=1
+                        moves=e.legal(hand,tuple(left or right))
+                        info=SimpleNamespace(card_play_action_seq=[right,left],legal_actions=moves,three_landlord_cards=known)
+                        feed=e.cooperation.finish_feed(info,seat,[pool],sizes)
+                        if feed is not None:
+                            hits+=1
+                            wins,n=e.evaluate(hand,[feed],seat,left,right,[pool],sizes[1],known=known)
+                            assert wins==[n],(seat,hand,pool,left,right,sizes,known,feed,wins,n)
+    assert checked==960 and hits>=231
+
+
 def counters():
     from verify_endgame import counts
     trace={}
@@ -140,6 +166,7 @@ if __name__=='__main__':
     profiles()
     check_replies()
     feeds()
+    verify_feed_outcomes()
     counters()
     splits()
     auctions()

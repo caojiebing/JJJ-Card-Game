@@ -127,11 +127,16 @@ def simulate(seed,profile,cap,seconds,level=2):
             plans=[]
             answer=e.suggest(info.player_hand_cards,left,right,seat,hist,bar,sizes,
                              bottom=bottom,plan=plans,blend=blend,secure=profile in ('classic','verified','secure','legacy1013','legacy1014'))
-            if plans and profile!='fast':
+            # The budget is end-to-end. Keep a small scheduling margin and
+            # never score an override that missed the simulated deadline.
+            remaining=seconds-(perf_counter()-start)-min(.05,.05*seconds)
+            if plans and profile!='fast' and remaining>0:
                 report={}
                 searches+=1
                 initial=answer
-                answer,_=e.deepen(plans[0],level,Event(),report,seconds,profile=profile,sample_cap=cap)
+                answer,_=e.deepen(plans[0],level,Event(),report,remaining,profile=profile,sample_cap=cap)
+                if perf_counter()-start>seconds:
+                    answer=initial
                 insufficient+=report.get('mode')=='sample' and report['trials']<24
                 errors+='resnet_error' in report
                 if answer!=initial:

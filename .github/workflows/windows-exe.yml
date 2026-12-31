@@ -68,6 +68,11 @@ jobs:
               Set-Content -Encoding ascii "dist/$mode.cmd"
           }
 
+          $arguments = '--check-search ' + $modes['combined']
+          $check = Start-Process -FilePath $exe.FullName -ArgumentList $arguments -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "Combined self-test failed with exit code $($check.ExitCode)" }
+          Get-ChildItem dist -File | Select-Object Name,Length
+
       - uses: actions/upload-artifact@v4
         with:
           name: JJAdvisor-Windows-x64-${{ github.run_number }}

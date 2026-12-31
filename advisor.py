@@ -52,7 +52,11 @@ from train_jj import retrain
 BLEND_WP='--blend-wp' in sys.argv
 BID_POLICY=next((p for p in ('guarded','wp','points','legacy') if '--bid-'+p in sys.argv),None)
 MODEL_NAME=BLEND_MODEL if BLEND_WP else (ROLE_MODEL if '--role-wp' in sys.argv else 'FPDou WP')
-APP_TITLE=f'出牌助手 V{VERSION} · {MODEL_NAME}'+(' · 实验推演' if SEARCH_PROFILE!='classic' else '')
+APP_TITLE=f'出牌助手 V{VERSION} · {MODEL_NAME}'
+if SEARCH_PROFILE!='classic':
+    APP_TITLE+=' · 严格复核' if SEARCH_PROFILE=='verified' else ' · 实验推演'
+if BID_POLICY:
+    APP_TITLE+=' · 叫分'+{'wp':'胜率','points':'积分','guarded':'保守','legacy':'经典'}[BID_POLICY]
 
 
 def inspect_table(image=None):
@@ -2071,7 +2075,8 @@ if __name__=='__main__':
         device=device and jj_recognition.gpu_ready(jj_recognition.active_model)
         sys.exit((0 if device else 1)+(0 if len(resnet_policy.gpu_batches())==3 else 2))
     if '--check-search' in sys.argv:
-        if SEARCH_PROFILE in ('combined','points','control','planning','tempo','team','secure'):
+        if BID_POLICY in ('wp','points','guarded') or SEARCH_PROFILE in (
+                'combined','points','control','planning','tempo','team','secure'):
             bidding.coefficients()
         # Exercise the packaged Darknet reader as well as the policy models.
         for model in ('cards-v6.weights','cards.weights'):
