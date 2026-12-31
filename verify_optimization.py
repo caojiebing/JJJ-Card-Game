@@ -17,6 +17,31 @@ def profiles():
     assert result['changed_games']==result['changed_wins']==6
 
 
+def pure_policy():
+    from verify_endgame import counts
+
+    # A deliberately suboptimal model must not be overridden, even by a
+    # one-move finish, a guaranteed handoff or the near-tie heuristic.
+    def choose_four(info,bottom):
+        return e.np.array([1. if m==[4] else .995 for m in info.legal_actions])
+
+    with patch.object(e.fpdou_policy,'scores',side_effect=choose_four), \
+         patch.object(e,'blended_scores',side_effect=AssertionError('unexpected blend')):
+        for hand,seat,pool,sizes in [('34567',0,'8877',(2,2)),('34Q',1,'789',(2,1))]:
+            plans=[]
+            assert e.suggest(e.cards(hand),[],[],seat,bar=counts(e.cards(pool)),remaining=sizes,
+                             plan=plans,pure=True,secure=True,blend=True)=='4'
+            assert not plans
+        assert e.suggest([3],[4],[],1,pure=True)=='要不起'
+
+    plans=[]
+    e.suggest(e.cards('D34567'),[],[],0,bar=counts(e.cards('8899')),remaining=(2,2),plan=plans)
+    info,seat,pools,sizes,_,values=plans[0]
+    candidate=(info,seat,pools,sizes,info.legal_actions.index([3]),values)
+    assert e.finish_only(candidate,Event())=='大王'
+    assert e.finish_only(candidate,Event(),seconds=0)=='3'
+
+
 def check_replies():
     plan=[]
     e.suggest(e.cards('22AKKTT998864'),[],[],0,bar=(0,2,3,2,2,2,0,1,1,0,2,3,1,0),
@@ -164,6 +189,7 @@ def losses():
 
 if __name__=='__main__':
     profiles()
+    pure_policy()
     check_replies()
     feeds()
     verify_feed_outcomes()

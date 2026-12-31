@@ -9,12 +9,22 @@
 | 启动文件 | 源码参数 | 影响范围 |
 |---|---|---|
 | `JJAdvisor-v10.15-FPDou-test.exe` | 无 | 默认 FPDou WP、原叫分规则、经典推演 |
+| `pure.cmd` | `--pure-fpdou` | 纯 FPDou WP，取原模型最高分合法动作，禁用选牌规则、融合和后台推演，保留叫分、画面核对与日志 |
 | `role.cmd` | `--role-wp` | 地主取 FPDou 与 DouZero WP 各 50%，农民沿用 FPDou |
 | `verified.cmd` | `--verified-search` | 抽样推演改牌前要求推至终局，并用另一批分牌和 ResNet 前三步应对复核，至少 24 组且净胜为正。超时或证据不足保留初评。完整枚举和确定收尾单独处理 |
 | `bid-wp.cmd` | `--bid-wp` | 用叫分前 17 张手牌和最低可叫分估计胜率 |
 | `combined.cmd` | `--role-wp --verified-search --bid-wp` | 同时启用以上三项，用于联合试验 |
 
-建议先用 EXE，再单独试一个开关。所有模式都检查余牌张数和点数上限，并在小残局中验证队友能否接手走完。额外参数包括全角色融合 `--blend-wp`、偏向高分的 `--bid-points`、已有叫分时提高加叫门槛的 `--bid-guarded` 和原有叫分规则 `--bid-legacy`。每类只选一项。融合前将 DouZero 分数限制到 [-1, 1]。
+建议先用 EXE，再单独试一个开关。所有模式都检查余牌张数和点数上限。纯模型模式跳过队友收尾捷径，只有一个合法动作时直接使用它。额外参数包括全角色融合 `--blend-wp`、偏向高分的 `--bid-points`、已有叫分时提高加叫门槛的 `--bid-guarded` 和原有叫分规则 `--bid-legacy`。每类只选一项。融合前将 DouZero 分数限制到 [-1, 1]。
+
+### 与论文基线对照
+
+[论文](https://arxiv.org/abs/2612.39450)表 9 中，FPDou 对 DouZero-WP 的地主胜率为 42.02%，农民胜率为 60.04%，双方换边后的平均胜率为 51.03%。一次评测在同一副牌上进行两局，FPDou 先控制地主，再同时控制两名农民。独立发牌的结果会波动。这个口径和随机轮换助手座位、由别的模型担任队友的混桌评测不同。
+
+- [参考模型测试](https://github.com/caojiebing/JJJ-Card-Game/actions/runs/52884492277)使用固定哈希的 FPDou 压缩包，直接调用上游动作生成、公开输入编码和三个角色的 PyTorch 网络。在 1000 个非强制决策中，8693 个候选动作的合法列表、69 个输入平面与首选动作全部一致。归一化到 [-1,1] 的评分最大绝对误差为 0.00000537。公开输入第 2 和第 3 号平面均为两家未见牌，训练用的全信息输入才会分开两家。
+- [换边评测](https://github.com/caojiebing/JJJ-Card-Game/actions/runs/52884281908)使用种子 810000 至 819999，本地 FPDou WP 与项目 DouZero WP 在 10000 副牌上的地主、农民、平均胜率依次为 41.14%、60.02%、50.58%。统计单位为牌局对，平均胜率的近似 95% 置信区间为 50.15% 至 51.01%。没有使用论文原始牌序，也未覆盖实际叫分和图像识别。
+- `python audit_fpdou.py` 检查从左右家牌面及历史重建的输入。另装 CPU 版 PyTorch 2.8 后加 `--archive reference.zip` 才会与原始模型比对。下载来源、环境版本及命令见 `.github/workflows/fpdou-audit.yml`。
+- `python verify_observation.py` 检查两条复盘和模拟牌序，Windows 下还检查缩放后的点数模板。加 `--archive 操作记录.zip` 可核对记录中的余牌、实际动作与异常标记，需人工标注的截图才能判断视觉识别是否正确。
 
 ### 可复现的对局评测
 
@@ -22,12 +32,15 @@
 
 ```bash
 python verify_optimization.py
+python duplicate_benchmark.py --deals 10000 --output build/duplicate.json
+python benchmark.py 3000 paired 960000 --profiles fpdou initial role-initial finish --report build/policies.json
 python benchmark.py 3000 paired 600000 --profiles fpdou role --resume build/role.jsonl --report build/role.json
 python benchmark.py 30 paired 700200 --profiles classic verified --seconds .5 --cap 48 --workers 1 --resume build/deep.jsonl --report build/deep.json
 python evaluate_bids.py build/role.jsonl --profile fpdou
 ```
 
 - 每个种子固定一副牌，按种子轮换被测座位，另外两家固定用 DouZero WP。纯模型的相同策略复用同一局，限时推演分别运行。机器负载会影响推演深度与耗时。第二条评测仅检查限时推演流程，正式比较请增加对局数并按实际档位设置时间。
+- `initial` 使用正常桌面初评和让牌、拦截等规则，`role-initial` 在初评基础上切换地主融合，`finish` 只在初评后追加最多 80 毫秒的收尾证明。
 - `fpdou`、`blend`、`role` 和 `wp` 比较纯模型。`classic`、`role-classic`、`verified`、`role-verified` 调用桌面出牌和搜索逻辑，使用准确的牌序与余牌，不模拟截图、玩家操作或倒计时。评测不包含叫分。
 - JSON 逐座位报告胜率、相对首个策略的新增胜局与损失胜局、百分点差、双侧配对检验、平均分、P95 耗时、超时比例和改牌原因。改牌局胜率只用于排查。基础分按地主两份、农民一份，每次炸弹翻倍。
 - 叫分评测只取被测座位为地主的记录，轮换叫分顺序，其余两家按原规则出价。竞得时计算叫分乘含炸弹倍数的分值，没叫或被超叫记零。未计入当农民的收益、春天或平台其他加倍规则。
